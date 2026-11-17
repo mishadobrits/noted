@@ -8,6 +8,7 @@
  *
  * Usage:
  *   node ipynb-to-html.js notebook.ipynb
+ *   node ipynb-to-html.js --settings settings.json
  *   node ipynb-to-html.js notebook.ipynb -o out.html
  *   node ipynb-to-html.js notebook.ipynb --notes notes.json
  *   node ipynb-to-html.js notebook.ipynb --readonly-notes
@@ -17,12 +18,21 @@
  * include a notes JSON file. --readonly-notes shows those notes but blocks
  * adding or editing them. The same lock is viewer.html?readonly-notes.
  * Tall outputs start collapsed; --no-hide-tall-outputs leaves them expanded.
+ * A settings file requires `notebook` and may contain `diff` and `notes` paths.
+ * Relative paths in it are resolved from the settings file's directory. `diff`
+ * is the older/base notebook; `notebook` is the newer notebook shown/exported.
  *
  * Module API (CommonJS / browser global IpynbToHtml):
  *   convertNotebookToHtml(notebookObj, {
- *     title, sourceName, notes, allowNotes, hideTallOutputs,
- *     exportNotebook, exportSourceName, noteStorageKey, diffInitialMode
+ *     title, sourceName, notes, allowNotes, hideTallOutputs, notesHorizontalGap,
+ *     noteConnectorThickness,
+ *     noteFocusHighlighting,
+ *     exportNotebook, exportSourceName, noteStorageKey, diffInitialMode,
+ *     diffExportMode,
+ *     initialCellNumber, deferHeavyOutputs, heavyOutputThreshold,
+ *     omitExportNotebook, deferredOutputs
  *   })
+ *   convertNotebookToHtml({ notebook: notebookObj, diff?, notes?, ...options })
  *   parseNotesList(data, label)
  *   notesFromNotebook(nb)
  *   loadNotebookJson(text) / validateNotebook(nb)
@@ -47,11 +57,24 @@
   var HtmlSanitize = loadSibling("html-sanitize.js", "HtmlSanitize");
   var MarkedBundle = loadSibling("marked-bundle.js", "MarkedBundle");
   var JupyterRemoveMath = loadSibling("jupyter-remove-math.js", "JupyterRemoveMath");
+  var JsDiff = loadSibling("jsdiff.min.js", "Diff");
   var CSS = pageStyles.css;
   var CONTINUOUS_CELL_FLOW_CSS = pageStyles.flow;
   var DIFF_EXTRA_CSS = pageStyles.diff;
   var INTERACTIVE_JS_WITH_DIFF_SUPPORT = loadSibling("notebook-viewer.js", "NotebookViewerSource");
   var DIFF_INTERACTIVE_JS = loadSibling("notebook-diff-mode.js", "NotebookDiffModeSource");
+
+  function normalizeNotesHorizontalGap(value) {
+    var parsed = Number(value);
+    if (!Number.isFinite(parsed)) return 5.125;
+    return Math.max(0.5, Math.min(8, Math.round(parsed * 8) / 8));
+  }
+
+  function normalizeNoteConnectorThickness(value) {
+    var parsed = Number(value);
+    if (!Number.isFinite(parsed)) return 0.140625;
+    return Math.max(0.0625, Math.min(0.5, Math.round(parsed * 64) / 64));
+  }
 
   // Also inlined at the top of notebook-viewer.js for downloaded pages.
   function blobToDataUrl(blob) {
@@ -158,9 +181,9 @@
     }
   }
 
-  var markedParseFn = null;
-  function markedParse(src) {
-    if (!markedParseFn) {
+  var markedApi = null;
+  function getMarkedApi() {
+    if (!markedApi) {
       var api = null;
       if (typeof require === "function") {
         try { api = require("./marked.umd.js"); } catch (e) { api = null; }
@@ -168,11 +191,13 @@
       if (!api && typeof globalThis !== "undefined") api = globalThis.marked;
       if (!api || typeof api.parse !== "function")
         throw new Error("Load marked.umd.js before ipynb-to-html.js");
-      markedParseFn = function (markdown) {
-        return api.parse(markdown, { async: false, gfm: true, breaks: false });
-      };
+      markedApi = api;
     }
-    var html = markedParseFn(src);
+    return markedApi;
+  }
+
+  function markedParse(src) {
+    var html = getMarkedApi().parse(src, { async: false, gfm: true, breaks: false });
     if (html && typeof html.then === "function")
       throw new Error("marked.parse returned a promise");
     return String(html || "");
@@ -300,6 +325,11 @@
 
   function resolveAnchorCellId(anchor, nb) {
     if (!anchor || anchor.target === "note") return anchor;
+    if (anchor.target === "cell_range") {
+      if (anchor.start_cell_id != null) anchor.start_cell_id = String(anchor.start_cell_id);
+      if (anchor.end_cell_id != null) anchor.end_cell_id = String(anchor.end_cell_id);
+      return anchor;
+    }
     if (anchor.cell_id != null && String(anchor.cell_id)) {
       anchor.cell_id = String(anchor.cell_id);
       delete anchor.cell;
@@ -365,6 +395,8 @@
       after_line: fields.after_line != null ? fields.after_line : null,
       side: fields.side != null ? fields.side : null,
       line: fields.line != null ? fields.line : null,
+      start_cell_id: fields.start_cell_id != null ? String(fields.start_cell_id) : null,
+      end_cell_id: fields.end_cell_id != null ? String(fields.end_cell_id) : null,
       range: fields.range || null,
       line_range: fields.line_range || null,
       start: fields.start != null ? fields.start : -1,
@@ -381,6 +413,11 @@
       if (a.cell_id != null) obj.cell_id = a.cell_id;
       obj.side = a.side === "above" ? "above" : "below";
       if (a.line != null) obj.line = a.line | 0;
+      return obj;
+    }
+    if (a.target === "cell_range") {
+      obj.start_cell_id = a.start_cell_id;
+      obj.end_cell_id = a.end_cell_id;
       return obj;
     }
     if (a.target === "between_lines") {
@@ -416,6 +453,7 @@
     var n = {
       note_id: fields.note_id,
       color: fields.color,
+      color_mode: fields.color_mode === "manual" ? "manual" : (fields.color_mode === "auto" ? "auto" : null),
       header: fields.header || "",
       comment: fields.comment || "",
       opacity: fields.opacity != null ? fields.opacity : 1,
@@ -453,6 +491,7 @@
     // Returns cell_id string (or null) for the primary anchor
     if (!(n.anchors && n.anchors.length)) return null;
     var p = notePrimary(n);
+    if (p.target === "cell_range") return p.start_cell_id != null ? p.start_cell_id : null;
     return p.cell_id != null ? p.cell_id : null;
   }
 
@@ -482,6 +521,7 @@
     return makeNote({
       note_id: n.note_id,
       color: n.color,
+      color_mode: n.color_mode,
       header: n.header,
       comment: n.comment,
       opacity: n.opacity,
@@ -501,6 +541,7 @@
       opacity: n.opacity,
       anchors: (n.anchors || []).map(anchorToJsonObj),
     };
+    if (n.color_mode === "auto" || n.color_mode === "manual") obj.color_mode = n.color_mode;
     if (n.header && String(n.header).trim()) obj.header = String(n.header);
     if (n.comment) obj.comment = n.comment;
     return obj;
@@ -514,10 +555,11 @@
       target !== "note" &&
       target !== "output" &&
       target !== "between_lines" &&
-      target !== "between_cells"
+      target !== "between_cells" &&
+      target !== "cell_range"
     )
       throw new Error(
-        label + ": target must be 'cell', 'note', 'output', 'between_lines', or 'between_cells'"
+        label + ": target must be 'cell', 'note', 'output', 'between_lines', 'between_cells', or 'cell_range'"
       );
 
     var substring = item.substring != null ? item.substring : "";
@@ -534,7 +576,7 @@
         throw new Error(label + ": range must contain integers with 0 <= start < end");
       range = [rangeStart | 0, rangeEnd | 0];
     }
-    if (target !== "between_lines" && target !== "between_cells" && substring === "" && !range)
+    if (target !== "between_lines" && target !== "between_cells" && target !== "cell_range" && substring === "" && !range)
       throw new Error(label + ": requires range or a legacy non-empty substring");
 
     var occRaw = item.occurrence != null ? item.occurrence : 0;
@@ -554,6 +596,8 @@
     var after_line = null;
     var line_range = null;
     var cell_line = null;
+    var start_cell_id = null;
+    var end_cell_id = null;
 
     function parseCellRef(obj, lbl) {
       if (obj.cell_id != null && String(obj.cell_id).trim() !== "") {
@@ -586,6 +630,13 @@
       output_index = output_index | 0;
       if (output_index < 0)
         throw new Error(label + ": output_index must be >= 0");
+    } else if (target === "cell_range") {
+      if (item.start_cell_id == null || String(item.start_cell_id).trim() === "")
+        throw new Error(label + ": cell_range target requires start_cell_id");
+      if (item.end_cell_id == null || String(item.end_cell_id).trim() === "")
+        throw new Error(label + ": cell_range target requires end_cell_id");
+      start_cell_id = String(item.start_cell_id);
+      end_cell_id = String(item.end_cell_id);
     } else if (target === "between_cells") {
       cref = parseCellRef(item, label + ": between_cells target");
       cell_id = cref.cell_id;
@@ -651,6 +702,8 @@
       line_range: line_range,
       side: side,
       line: cell_line,
+      start_cell_id: start_cell_id,
+      end_cell_id: end_cell_id,
     });
   }
 
@@ -670,6 +723,9 @@
       if (typeof color !== "string" || !color.trim())
         throw new Error(label + "[" + i + "]: color must be a non-empty string");
       color = HtmlSanitize.safeHexColor(color);
+      var color_mode = item.color_mode == null ? null : String(item.color_mode);
+      if (color_mode !== null && color_mode !== "auto" && color_mode !== "manual")
+        throw new Error(label + "[" + i + "].color_mode must be auto or manual");
       var comment = item.comment || "";
       if (typeof comment !== "string") comment = String(comment);
       var header = item.header || "";
@@ -709,6 +765,7 @@
         makeNote({
           note_id: i,
           color: color,
+          color_mode: color_mode,
           header: header,
           comment: comment,
           opacity: opacity,
@@ -1400,6 +1457,461 @@
     );
   }
 
+  function markdownDiffNote(status, start, end, serial) {
+    return {
+      note_id: "__diff_" + (status === "-" ? "del" : "add") + "_md_" + serial,
+      color: status === "-" ? "#ffcdd2" : "#c8e6c9",
+      opacity: 1,
+      comment: "",
+      header: "",
+      anchors: [],
+      anchor_index: 0,
+      start: start,
+      end: end,
+    };
+  }
+
+  function markdownWordDecorations(baseSource, headSource) {
+    var changes = JsDiff.diffWordsWithSpace(String(baseSource || ""), String(headSource || ""), {
+      timeout: 250,
+      maxEditLength: 8000,
+    });
+    if (!changes) {
+      changes = [];
+      if (baseSource) changes.push({ value: String(baseSource), removed: true });
+      if (headSource) changes.push({ value: String(headSource), added: true });
+    }
+    var base = [];
+    var head = [];
+    var baseOffset = 0;
+    var headOffset = 0;
+    var serial = 0;
+    changes.forEach(function (change) {
+      var value = String(change.value || "");
+      if (change.removed) {
+        if (value) base.push(markdownDiffNote("-", baseOffset, baseOffset + value.length, serial++));
+        baseOffset += value.length;
+      } else if (change.added) {
+        if (value) head.push(markdownDiffNote("+", headOffset, headOffset + value.length, serial++));
+        headOffset += value.length;
+      } else {
+        baseOffset += value.length;
+        headOffset += value.length;
+      }
+    });
+    return { base: base, head: head };
+  }
+
+  function restoreMarkdownBlockMath(raw, math) {
+    return String(raw || "").replace(/@@(\d+)@@/g, function (match, index) {
+      return math[index] == null ? match : math[index];
+    });
+  }
+
+  function markdownBlocks(source) {
+    var extracted = JupyterRemoveMath.removeMath(String(source || ""));
+    var tokens = getMarkedApi().lexer(extracted.text, {
+      async: false,
+      gfm: true,
+      breaks: false,
+    });
+    return tokens.map(function (token) {
+      return {
+        type: String(token.type || "text"),
+        raw: restoreMarkdownBlockMath(token.raw || token.text || "", extracted.math),
+        depth: token.depth == null ? null : Number(token.depth),
+        ordered: token.ordered == null ? null : !!token.ordered,
+      };
+    });
+  }
+
+  function markdownBlockKey(block) {
+    return block.type + "\u0000" + block.raw;
+  }
+
+  function renderMarkdownDiffFragment(source, decorations) {
+    var html = markdownToHtml(source);
+    if (decorations && decorations.length) {
+      html = injectNoteMarksIntoHtml(html, source, decorations);
+      html = markDiffDecorationClasses(html);
+      var texSearchFrom = 0;
+      html = html.replace(
+        /<span class="tex-math" data-tex="([^"]*)">[\s\S]*?<\/span>/g,
+        function (whole, encodedTex) {
+          var tex = unescapeHtml(encodedTex);
+          var start = String(source || "").indexOf(tex, texSearchFrom);
+          if (start < 0) start = String(source || "").indexOf(tex);
+          if (start < 0) return whole;
+          var end = start + tex.length;
+          texSearchFrom = end;
+          var decoration = decorations.find(function (note) {
+            return note.start < end && note.end > start;
+          });
+          if (!decoration) return whole;
+          var deleted = String(decoration.note_id).indexOf("__diff_del_") === 0;
+          return (
+            '<mark class="diff-inline ' + (deleted ? "diff-inline-del" : "diff-inline-add") +
+            '" data-note="' + decoration.note_id + '" data-anchor="0">' + whole + "</mark>"
+          );
+        }
+      );
+    }
+    return html;
+  }
+
+  function markdownDiffSideHtml(source, side, decorations) {
+    if (!source && !decorations.length) return "";
+    var label = side === "old" ? "Previous Markdown" : "New Markdown";
+    return (
+      '<div class="markdown-diff-side markdown-diff-' + side + '" aria-label="' + label + '">' +
+      renderMarkdownDiffFragment(source, decorations) +
+      "</div>"
+    );
+  }
+
+  function renderMarkdownChangedBlocks(baseBlocks, headBlocks) {
+    return alignMarkdownBlocks(baseBlocks, headBlocks).map(function (op) {
+      if (op.type === "equal") return markdownToHtml(op.head.raw);
+      if (op.type === "pair") return renderMarkdownInlinePair(op.base, op.head);
+      if (op.type === "delete") return markdownDiffSideHtml(op.base.raw, "old", []);
+      return markdownDiffSideHtml(op.head.raw, "new", []);
+    }).join("");
+  }
+
+  function renderedVisibleText(html) {
+    return htmlTextChunks(String(html || "")).map(function (chunk) {
+      return chunk[0] === "text" ? unescapeHtml(chunk[1]) : "";
+    }).join("").replace(/\s+/g, " ").trim();
+  }
+
+  function visibleSimilarity(a, b) {
+    a = String(a || "");
+    b = String(b || "");
+    if (a === b) return 1;
+    if (!a || !b) return 0;
+    var changes = JsDiff.diffWordsWithSpace(a, b, { timeout: 100, maxEditLength: 4000 });
+    if (!changes) return 0;
+    var common = 0;
+    changes.forEach(function (change) {
+      if (!change.added && !change.removed) common += String(change.value || "").length;
+    });
+    return common / Math.max(a.length, b.length, 1);
+  }
+
+  function blocksCompatible(base, head) {
+    if (!base || !head || base.type !== head.type) return false;
+    if (base.type === "heading" && base.depth !== head.depth) return false;
+    if (base.type === "list" && base.ordered !== head.ordered) return false;
+    return true;
+  }
+
+  function alignSimilarSequences(baseItems, headItems, options) {
+    options = options || {};
+    var n = baseItems.length;
+    var m = headItems.length;
+    var dp = new Array(n + 1);
+    var back = new Array(n + 1);
+    for (var i = 0; i <= n; i++) {
+      dp[i] = new Array(m + 1).fill(Infinity);
+      back[i] = new Array(m + 1).fill(null);
+    }
+    dp[0][0] = 0;
+    for (i = 1; i <= n; i++) {
+      dp[i][0] = i;
+      back[i][0] = "delete";
+    }
+    for (var j = 1; j <= m; j++) {
+      dp[0][j] = j;
+      back[0][j] = "add";
+    }
+    for (i = 1; i <= n; i++) {
+      for (j = 1; j <= m; j++) {
+        var del = dp[i - 1][j] + 1;
+        var add = dp[i][j - 1] + 1;
+        var best = del;
+        var kind = "delete";
+        if (add < best) {
+          best = add;
+          kind = "add";
+        }
+        var base = baseItems[i - 1];
+        var head = headItems[j - 1];
+        var equal = options.equal ? options.equal(base, head) : base === head;
+        var compatible = equal || !options.compatible || options.compatible(base, head);
+        var similarity = equal ? 1 : compatible && options.similarity
+          ? options.similarity(base, head)
+          : 0;
+        if (equal || (compatible && similarity >= (options.threshold == null ? 0.12 : options.threshold))) {
+          var pairCost = dp[i - 1][j - 1] + (equal ? 0 : 1.35 - 0.75 * similarity);
+          if (pairCost <= best) {
+            best = pairCost;
+            kind = equal ? "equal" : "pair";
+          }
+        }
+        dp[i][j] = best;
+        back[i][j] = kind;
+      }
+    }
+    var ops = [];
+    i = n;
+    j = m;
+    while (i || j) {
+      kind = back[i][j];
+      if ((kind === "equal" || kind === "pair") && i && j) {
+        ops.push({ type: kind, base: baseItems[i - 1], head: headItems[j - 1] });
+        i--;
+        j--;
+      } else if (kind === "delete" && i) {
+        ops.push({ type: "delete", base: baseItems[i - 1] });
+        i--;
+      } else {
+        ops.push({ type: "add", head: headItems[j - 1] });
+        j--;
+      }
+    }
+    return ops.reverse();
+  }
+
+  function alignMarkdownBlocks(baseBlocks, headBlocks) {
+    return alignSimilarSequences(baseBlocks, headBlocks, {
+      equal: function (base, head) {
+        return base.type === head.type && base.raw === head.raw;
+      },
+      compatible: blocksCompatible,
+      similarity: function (base, head) {
+        return visibleSimilarity(
+          renderedVisibleText(markdownToHtml(base.raw)),
+          renderedVisibleText(markdownToHtml(head.raw))
+        );
+      },
+      threshold: 0.1,
+    });
+  }
+
+  function atomizeMarkdownMathPair(baseHtml, headHtml) {
+    var atoms = {};
+    var keys = {};
+    var next = 0;
+    function atomize(html, side) {
+      return String(html || "").replace(
+        /<span class="tex-math" data-tex="([^"]*)">[\s\S]*?<\/span>/g,
+        function (whole, encodedTex) {
+          var tex = unescapeHtml(encodedTex);
+          var key = keys[tex];
+          if (!key) {
+            key = String.fromCharCode(0xe000 + next++);
+            keys[tex] = key;
+            atoms[key] = { tex: tex, base: null, head: null };
+          }
+          atoms[key][side] = whole;
+          return key;
+        }
+      );
+    }
+    return { base: atomize(baseHtml, "base"), head: atomize(headHtml, "head"), atoms: atoms };
+  }
+
+  function visibleHtmlModel(html) {
+    var chunks = htmlTextChunks(String(html || ""));
+    var visible = "";
+    chunks.forEach(function (chunk) {
+      if (chunk[0] === "text") visible += unescapeHtml(chunk[1]);
+    });
+    return { html: String(html || ""), chunks: chunks, visible: visible };
+  }
+
+  function renderAtomizedText(value, atoms, side) {
+    var out = [];
+    var plain = "";
+    function flush() {
+      if (!plain) return;
+      out.push(escapeHtml(plain));
+      plain = "";
+    }
+    Array.from(String(value || "")).forEach(function (ch) {
+      if (atoms[ch]) {
+        flush();
+        out.push(atoms[ch][side] || atoms[ch].head || atoms[ch].base || escapeHtml(atoms[ch].tex));
+      } else {
+        plain += ch;
+      }
+    });
+    flush();
+    return out.join("");
+  }
+
+  function diffMarkHtml(kind, html) {
+    if (!html) return "";
+    return '<mark class="diff-inline diff-inline-' + kind + '">' + html + "</mark>";
+  }
+
+  function mergeRenderedHtml(baseHtml, headHtml) {
+    var atomized = atomizeMarkdownMathPair(baseHtml, headHtml);
+    var baseModel = visibleHtmlModel(atomized.base);
+    var headModel = visibleHtmlModel(atomized.head);
+    if (baseModel.visible === headModel.visible) return headHtml;
+    var changes = JsDiff.diffWordsWithSpace(baseModel.visible, headModel.visible, {
+      timeout: 250,
+      maxEditLength: 8000,
+    });
+    if (!changes) return null;
+    var additions = new Array(headModel.visible.length).fill(false);
+    var insertions = {};
+    var headOffset = 0;
+    changes.forEach(function (change) {
+      var value = String(change.value || "");
+      if (change.removed) {
+        if (!insertions[headOffset]) insertions[headOffset] = [];
+        insertions[headOffset].push(value);
+      } else if (change.added) {
+        for (var ai = headOffset; ai < headOffset + value.length; ai++) additions[ai] = true;
+        headOffset += value.length;
+      } else {
+        headOffset += value.length;
+      }
+    });
+
+    var out = [];
+    var pos = 0;
+    var emitted = {};
+    function emitRemoved(at) {
+      if (emitted[at] || !insertions[at]) return;
+      emitted[at] = true;
+      insertions[at].forEach(function (value) {
+        out.push(diffMarkHtml("del", renderAtomizedText(value, atomized.atoms, "base")));
+      });
+    }
+    headModel.chunks.forEach(function (chunk) {
+      if (chunk[0] === "tag") {
+        if (/^<\//.test(chunk[1])) emitRemoved(pos);
+        out.push(chunk[1]);
+        return;
+      }
+      var decoded = unescapeHtml(chunk[1]);
+      var i = 0;
+      while (i < decoded.length) {
+        emitRemoved(pos);
+        var added = !!additions[pos];
+        var j = i + 1;
+        while (j < decoded.length && !!additions[pos + j - i] === added && !insertions[pos + j - i]) j++;
+        var rendered = renderAtomizedText(decoded.slice(i, j), atomized.atoms, "head");
+        out.push(added ? diffMarkHtml("add", rendered) : rendered);
+        pos += j - i;
+        i = j;
+      }
+    });
+    emitRemoved(pos);
+    return out.join("");
+  }
+
+  function extractTopLevelListItems(html) {
+    var items = [];
+    var re = /<\/?li\b[^>]*>/gi;
+    var depth = 0;
+    var start = -1;
+    var openEnd = -1;
+    var openTag = "";
+    var match;
+    while ((match = re.exec(String(html || "")))) {
+      var closing = /^<\//.test(match[0]);
+      if (!closing) {
+        if (depth === 0) {
+          start = match.index;
+          openEnd = re.lastIndex;
+          openTag = match[0];
+        }
+        depth++;
+      } else if (depth) {
+        depth--;
+        if (depth === 0) {
+          items.push({
+            start: start,
+            end: re.lastIndex,
+            openTag: openTag,
+            closeTag: match[0],
+            inner: String(html || "").slice(openEnd, match.index),
+            whole: String(html || "").slice(start, re.lastIndex),
+          });
+        }
+      }
+    }
+    return items;
+  }
+
+  function addHtmlClass(openTag, className) {
+    if (/\bclass\s*=/.test(openTag)) {
+      return openTag.replace(/\bclass=(['"])(.*?)\1/, function (_, quote, classes) {
+        return "class=" + quote + classes + " " + className + quote;
+      });
+    }
+    return openTag.replace(/>$/, ' class="' + className + '">');
+  }
+
+  function mergeRenderedLists(baseHtml, headHtml) {
+    var baseItems = extractTopLevelListItems(baseHtml);
+    var headItems = extractTopLevelListItems(headHtml);
+    if (!baseItems.length || !headItems.length) return null;
+    var ops = alignSimilarSequences(baseItems, headItems, {
+      equal: function (base, head) { return base.inner === head.inner; },
+      similarity: function (base, head) {
+        return visibleSimilarity(renderedVisibleText(base.inner), renderedVisibleText(head.inner));
+      },
+      threshold: 0.08,
+    });
+    var prefix = headHtml.slice(0, headItems[0].start);
+    var suffix = headHtml.slice(headItems[headItems.length - 1].end);
+    var body = ops.map(function (op) {
+      if (op.type === "equal") return op.head.whole;
+      if (op.type === "pair") {
+        var merged = mergeRenderedHtml(op.base.inner, op.head.inner);
+        return op.head.openTag + (merged == null ? op.head.inner : merged) + op.head.closeTag;
+      }
+      if (op.type === "delete") {
+        return addHtmlClass(op.base.openTag, "markdown-diff-list-item-old") + op.base.inner + op.base.closeTag;
+      }
+      return addHtmlClass(op.head.openTag, "markdown-diff-list-item-new") + op.head.inner + op.head.closeTag;
+    }).join("");
+    return prefix + body + suffix;
+  }
+
+  function renderMarkdownInlinePair(baseBlock, headBlock) {
+    var baseHtml = markdownToHtml(baseBlock.raw);
+    var headHtml = markdownToHtml(headBlock.raw);
+    var merged = baseBlock.type === "list"
+      ? mergeRenderedLists(baseHtml, headHtml)
+      : mergeRenderedHtml(baseHtml, headHtml);
+    if (merged == null || (renderedVisibleText(baseHtml) === renderedVisibleText(headHtml) && baseHtml !== headHtml)) {
+      var decorations = markdownWordDecorations(baseBlock.raw, headBlock.raw);
+      return markdownDiffSideHtml(baseBlock.raw, "old", decorations.base) +
+        markdownDiffSideHtml(headBlock.raw, "new", decorations.head);
+    }
+    return '<div class="markdown-diff-inline-block">' + merged + "</div>";
+  }
+
+  function markdownVisualSignature(html) {
+    return htmlTextChunks(html).map(function (chunk) {
+      if (chunk[0] === "tag") return chunk[1];
+      return unescapeHtml(chunk[1]).replace(/\s+/g, " ");
+    }).join("").replace(/>\s+</g, "><").trim();
+  }
+
+  function renderMarkdownSemanticDiff(baseSource, headSource) {
+    baseSource = String(baseSource || "");
+    headSource = String(headSource || "");
+    var baseHtml = markdownToHtml(baseSource);
+    var headHtml = markdownToHtml(headSource);
+    if (markdownVisualSignature(baseHtml) === markdownVisualSignature(headHtml)) {
+      return { html: headHtml, sourceOnly: baseSource !== headSource };
+    }
+
+    var baseBlocks = markdownBlocks(baseSource);
+    var headBlocks = markdownBlocks(headSource);
+    return {
+      html: renderMarkdownChangedBlocks(baseBlocks, headBlocks),
+      sourceOnly: false,
+    };
+  }
+
 
   function noteCardHtml(n, bodyHtml, depth) {
     depth = depth || 0;
@@ -1542,7 +2054,65 @@
     return "";
   }
 
-  function renderOutput(output, outputIndex, cellIndex, notes) {
+  function outputTextSize(output) {
+    var total = 0;
+    function add(value) {
+      if (Array.isArray(value)) {
+        for (var i = 0; i < value.length; i++) add(value[i]);
+      } else if (value && typeof value === "object") {
+        try { total += JSON.stringify(value).length; }
+        catch (error) { total += String(value).length; }
+      } else if (value != null) total += String(value).length;
+    }
+    add(output && output.text);
+    add(output && output.traceback);
+    var data = output && output.data || {};
+    Object.keys(data).forEach(function (key) { add(data[key]); });
+    return total;
+  }
+
+  function isHeavyOutput(output, threshold) {
+    var data = output && output.data || {};
+    if (data["image/png"] != null || data["image/jpeg"] != null ||
+        data["image/jpg"] != null || data["image/svg+xml"] != null ||
+        data["text/html"] != null) return true;
+    return outputTextSize(output) >= (Number(threshold) || 24000);
+  }
+
+  function estimatedDeferredOutputHeight(output) {
+    var data = output && output.data || {};
+    var metadata = output && output.metadata || {};
+    var imageMeta = metadata["image/png"] || metadata["image/jpeg"] || metadata;
+    var declared = Number(imageMeta && imageMeta.height);
+    if (declared > 0) return Math.max(96, Math.min(720, Math.round(declared + 28)));
+    if (data["image/png"] != null || data["image/jpeg"] != null || data["image/jpg"] != null ||
+        data["image/svg+xml"] != null) return 360;
+    if (data["text/html"] != null) return 300;
+    var text = outputAnnotatableText(output);
+    var lines = Math.max(1, String(text || "").split("\n").length);
+    return Math.max(96, Math.min(480, 28 + lines * 18));
+  }
+
+  function deferredOutputPlaceholder(id, height) {
+    return '<div class="deferred-output-slot" data-deferred-output-id="' +
+      escapeHtml(String(id)) + '" data-deferred-output-state="placeholder" style="height:' +
+      Math.max(1, Number(height) || 240) + 'px"><div class="deferred-output-placeholder">' +
+      '<span class="deferred-output-spinner" aria-hidden="true"></span>' +
+      '<span>Output loads when it is near the viewport</span></div></div>';
+  }
+
+  function lightweightHydrationOutput(output) {
+    var copy = JSON.parse(JSON.stringify(output));
+    var data = copy && copy.data;
+    if (!data) return copy;
+    delete data["image/png"];
+    delete data["image/jpeg"];
+    delete data["image/jpg"];
+    delete data["image/svg+xml"];
+    return copy;
+  }
+
+  function renderOutput(output, outputIndex, cellIndex, notes, renderOptions) {
     var otype = output.output_type || "";
     var matched = (notes || []).filter(function (n) {
       return n.start >= 0;
@@ -1563,6 +2133,23 @@
 
     function row(promptHtml, bodyHtml) {
       return '<div class="output-row">' + promptHtml + bodyHtml + "</div>";
+    }
+
+    if (renderOptions && renderOptions.deferHeavyOutputs && isHeavyOutput(output, renderOptions.heavyOutputThreshold)) {
+      var deferredId = "output-" + renderOptions.deferredOutputs.length;
+      var deferredHeight = estimatedDeferredOutputHeight(output);
+      var fullHtml = renderOutput(output, outputIndex, cellIndex, notes, null);
+      renderOptions.deferredOutputs.push({
+        id: deferredId,
+        cellId: String(cellIndex),
+        cellIndex: renderOptions.currentCellIndex,
+        outputIndex: outputIndex,
+        synthetic: !!renderOptions.currentSyntheticOutput,
+        height: deferredHeight,
+        html: fullHtml,
+        output: lightweightHydrationOutput(output),
+      });
+      return deferredOutputPlaceholder(deferredId, deferredHeight);
     }
 
     if (otype === "stream") {
@@ -1678,6 +2265,25 @@
    * consecutive deleted (or added) lines. No −/+ glyphs. Skipped for wholly
    * add/del cells (background suffices) and for compact inline/equal lines.
    */
+  function diffLineRuns(lineStatuses) {
+    var runs = [];
+    var i = 0;
+    while (i < lineStatuses.length) {
+      var status = lineStatuses[i];
+      var kind = status === "-" ? "del" : status === "+" ? "add" : "pad";
+      var j = i + 1;
+      while (j < lineStatuses.length) {
+        status = lineStatuses[j];
+        var nextKind = status === "-" ? "del" : status === "+" ? "add" : "pad";
+        if (nextKind !== kind) break;
+        j++;
+      }
+      runs.push({ kind: kind, count: j - i });
+      i = j;
+    }
+    return runs;
+  }
+
   function stripeRailHtml(lineStatuses, wholeStatus) {
     if (!lineStatuses || !lineStatuses.length) return "";
     if (wholeStatus === "add" || wholeStatus === "del") return "";
@@ -1689,18 +2295,7 @@
       }
     }
     if (!hasMark) return "";
-    function kindOf(s) {
-      return s === "-" ? "del" : s === "+" ? "add" : "pad";
-    }
-    var runs = [];
-    i = 0;
-    while (i < lineStatuses.length) {
-      var kind = kindOf(lineStatuses[i]);
-      var j = i + 1;
-      while (j < lineStatuses.length && kindOf(lineStatuses[j]) === kind) j++;
-      runs.push({ kind: kind, count: j - i });
-      i = j;
-    }
+    var runs = diffLineRuns(lineStatuses);
     // flex-grow by line count: rail stretches to the <pre> height so stripes
     // stay aligned even when highlight metrics differ slightly from em math.
     var parts = runs.map(function (r) {
@@ -1721,34 +2316,29 @@
 
   /**
    * Full-line red/green backgrounds from the same diff.lines array as the
-   * stripe rail. Equal-height stops (1/N each) track flex stripe rows without
-   * changing stripe layout. Uses --diff-*-bg so tint stays visible on white.
+   * stripe rail. Solid flex rows avoid Chromium's blurred and slightly shifted
+   * rendering of long gradients with many hard color stops.
    */
-  function diffLineBackgroundStyle(lineStatuses) {
+  function diffLineTintHtml(lineStatuses) {
     if (!lineStatuses || !lineStatuses.length) return "";
-    var n = lineStatuses.length;
     var has = false;
-    var stops = [];
-    for (var i = 0; i < n; i++) {
-      var s = lineStatuses[i];
-      var color = "transparent";
-      if (s === "-") {
-        color = "var(--diff-del-bg)";
+    for (var i = 0; i < lineStatuses.length; i++) {
+      if (lineStatuses[i] === "-" || lineStatuses[i] === "+") {
         has = true;
-      } else if (s === "+") {
-        color = "var(--diff-add-bg)";
-        has = true;
+        break;
       }
-      var a = ((100 * i) / n).toFixed(4);
-      var b = ((100 * (i + 1)) / n).toFixed(4);
-      stops.push(color + " " + a + "%", color + " " + b + "%");
     }
     if (!has) return "";
-    return (
-      "background-image:linear-gradient(to bottom, " +
-      stops.join(", ") +
-      ");"
-    );
+    var parts = diffLineRuns(lineStatuses).map(function (run) {
+      return (
+        '<span class="diff-line-tint ' +
+        run.kind +
+        '" style="flex:' +
+        run.count +
+        ' 0 0"></span>'
+      );
+    });
+    return '<span class="diff-line-tints" aria-hidden="true">' + parts.join("") + "</span>";
   }
 
   function diffDecorationSpans(source, diff) {
@@ -1852,15 +2442,14 @@
 
   function sourceDiffView(codeInnerHtml, diff, className) {
     var rail = stripeRailHtml(diff.lines, diff.status);
-    var bg = diffLineBackgroundStyle(diff.lines);
-    var lined = bg ? " diff-lined" : "";
-    var style = bg ? ' style="' + bg + '"' : "";
+    var tints = diffLineTintHtml(diff.lines);
+    var lined = tints ? " diff-lined" : "";
     var pre =
       '<pre class="source annotatable' +
       lined +
-      '" data-role="cell-source"' +
-      style +
-      "><code>" +
+      '" data-role="cell-source">' +
+      tints +
+      "<code>" +
       codeInnerHtml +
       "</code></pre>";
     var content = rail
@@ -1869,7 +2458,7 @@
     return '<div class="diff-source-view ' + className + '">' + content + "</div>";
   }
 
-  function wrapSourceWithOptionalGutter(codeInnerHtml, diff, rightInnerHtml, filteredView, additionsView, renderedRight) {
+  function wrapSourceWithOptionalGutter(codeInnerHtml, diff, rightInnerHtml, filteredView, additionsView) {
     if (!diff || !diff.lines || !diff.lines.length) {
       return (
         '<pre class="source annotatable" data-role="cell-source"><code>' +
@@ -1878,7 +2467,7 @@
       );
     }
     var fullView = sourceDiffView(codeInnerHtml, diff, "diff-full-source");
-    if (rightInnerHtml == null) return fullView;
+    if (rightInnerHtml == null && !filteredView && !additionsView) return fullView;
     return (
       fullView +
       (filteredView
@@ -1887,10 +2476,11 @@
       (additionsView
         ? sourceDiffView(additionsView.html, additionsView.diff, "diff-additions-source")
         : "") +
-      (renderedRight
-        ? '<div class="diff-right-source">' + rightInnerHtml + '</div>'
-        : '<pre class="source annotatable diff-right-source" data-role="cell-source"><code>' +
-          rightInnerHtml + "</code></pre>")
+      (rightInnerHtml != null
+        ? '<pre class="source annotatable diff-right-source" data-role="cell-source"><code>' +
+          rightInnerHtml +
+          "</code></pre>"
+        : "")
     );
   }
 
@@ -1947,7 +2537,7 @@
     );
   }
 
-  function renderCell(cell, cellIndex, language, allNotes) {
+  function renderCell(cell, cellIndex, language, allNotes, renderOptions) {
     var ctype = cell.cell_type || "";
     var src = sourceText(cell);
     var cellId = cell.id != null ? String(cell.id) : String(cellIndex);
@@ -1978,12 +2568,18 @@
             synth.output_index != null ? synth.output_index : 0
           )
         : [];
+      if (renderOptions) {
+        renderOptions.currentCellIndex = cellIndex;
+        renderOptions.currentSyntheticOutput = true;
+      }
       var body = renderOutput(
         outObj,
         synth.output_index != null ? synth.output_index : 0,
         cellId,
-        outputMatched
+        outputMatched,
+        renderOptions
       );
+      if (renderOptions) renderOptions.currentSyntheticOutput = false;
       return wrapCell(
         cellId,
         "cell-raw cell-synthetic-output" + diffCls,
@@ -1993,18 +2589,95 @@
       );
     }
 
-    if (ctype === "markdown" && !(diff && diff.right_source != null && diff.status === "change")) {
-      var inner = renderMarkdownWithNotes(src, matched);
-      // Unchanged and wholly added/deleted Markdown keeps its rendered view.
+    if (ctype === "markdown") {
+      if (!diff || !diff.markdown || diff.status === "equal") {
+        var inner = renderMarkdownWithNotes(src, matched);
+        return wrapCell(
+          cellId,
+          "cell-md" + diffCls,
+          inner,
+          matched.concat(outAnchorNotes),
+          diff
+        );
+      }
+
+      var markdownBaseSource = String(diff.base_source || "");
+      var markdownHeadSource = String(diff.right_source || "");
+      var semantic = renderMarkdownSemanticDiff(markdownBaseSource, markdownHeadSource);
+      var markdownDecorations = diffDecorationSpans(src, diff);
+      var markdownSourceNotes = diff && diff.right_source != null
+        ? markdownDecorations
+        : matched.concat(markdownDecorations);
+      var markdownSourceHtml = markDiffDecorationClasses(
+        renderPlainWithNotes(src, markdownSourceNotes)
+      );
+      var markdownRightHtml = renderPlainWithNotes(markdownHeadSource, matched);
+      var markdownFiltered = namedDiffVariant(diff, "filtered");
+      var markdownAdditions = additionsOnlyVariant(
+        markdownFiltered ? markdownFiltered.source : src,
+        markdownFiltered ? markdownFiltered.diff : diff
+      );
+      var markdownFilteredNotes = markdownFiltered
+        ? matchCellSourceAnchors(markdownFiltered.source, allNotes, cellId)
+        : [];
+      var markdownAdditionsNotes = markdownAdditions
+        ? matchCellSourceAnchors(markdownAdditions.source, allNotes, cellId)
+        : [];
+      var markdownSourceViews = wrapSourceWithOptionalGutter(
+        markdownSourceHtml,
+        diff,
+        markdownRightHtml,
+        markdownFiltered
+          ? {
+              html: markDiffDecorationClasses(
+                renderPlainWithNotes(
+                  markdownFiltered.source,
+                  markdownFilteredNotes.concat(
+                    diffDecorationSpans(markdownFiltered.source, markdownFiltered.diff)
+                  )
+                )
+              ),
+              diff: markdownFiltered.diff,
+            }
+          : null,
+        markdownAdditions
+          ? {
+              html: markDiffDecorationClasses(
+                renderPlainWithNotes(
+                  markdownAdditions.source,
+                  markdownAdditionsNotes.concat(
+                    diffDecorationSpans(markdownAdditions.source, markdownAdditions.diff)
+                  )
+                )
+              ),
+              diff: markdownAdditions.diff,
+            }
+          : null
+      );
+      inner =
+        '<div class="markdown-diff-toolbar">' +
+        (semantic.sourceOnly
+          ? '<span class="markdown-source-changed">Source changed</span>'
+          : "") +
+        '<button type="button" class="markdown-diff-toggle" data-markdown-diff-toggle aria-pressed="false">Source diff</button>' +
+        "</div>" +
+        '<div class="markdown-diff-rendered-view">' +
+        '<div class="md-rendered annotatable markdown-diff-rendered" data-role="md-rendered">' +
+        semantic.html +
+        "</div></div>" +
+        '<div class="markdown-diff-head-view">' +
+        renderMarkdownWithNotes(markdownHeadSource, matched) +
+        "</div>" +
+        '<div class="markdown-diff-source-view">' + markdownSourceViews + "</div>";
       return wrapCell(
         cellId,
-        "cell-md" + diffCls,
+        "cell-md cell-md-diff" + diffCls,
         inner,
         matched.concat(outAnchorNotes),
         diff
       );
     }
-    if (ctype === "raw" || ctype === "markdown") {
+    if (ctype === "raw") {
       var rawDecorations = diffDecorationSpans(src, diff);
       var rawDisplayNotes =
         diff && diff.right_source != null
@@ -2015,9 +2688,7 @@
       );
       var rightAnnotated =
         diff && diff.right_source != null
-          ? (ctype === "markdown"
-            ? renderMarkdownWithNotes(noteSource, matched)
-            : renderPlainWithNotes(noteSource, matched))
+          ? renderPlainWithNotes(noteSource, matched)
           : null;
       var rawFiltered = namedDiffVariant(diff, "filtered");
       var rawAdditions = additionsOnlyVariant(
@@ -2059,12 +2730,11 @@
               ),
               diff: rawAdditions.diff,
             }
-          : null,
-        ctype === "markdown"
+          : null
       );
       return wrapCell(
         cellId,
-        (ctype === "markdown" ? "cell-md" : "cell-raw") + diffCls,
+        "cell-raw" + diffCls,
         inner,
         matched.concat(outAnchorNotes),
         diff
@@ -2142,7 +2812,11 @@
             cellId,
             i
           );
-          blocks.push(renderOutput(outputs[i], i, cellId, oiSpans));
+          if (renderOptions) {
+            renderOptions.currentCellIndex = cellIndex;
+            renderOptions.currentSyntheticOutput = false;
+          }
+          blocks.push(renderOutput(outputs[i], i, cellId, oiSpans, renderOptions));
         }
         blocks.push("</div>");
       }
@@ -2157,21 +2831,14 @@
     return "";
   }
 
-  function convertNotebookToHtml(nb, options) {
-    maxPromptChars = 0;
-    options = options || {};
-    var title = options.title != null ? options.title : "notebook";
-    var sourceName = options.sourceName != null ? options.sourceName : "notebook.ipynb";
-    var allowNotes = options.allowNotes !== false;
-    ensureNotebookCellIds(nb);
-    var notes = options.notes;
+  function normalizedNotesForNotebook(nb, value) {
+    var notes = value;
     if (notes == null) {
       notes = [];
     } else if (!Array.isArray(notes)) {
       notes = parseNotesList(notes);
     } else if (
-      notes.length &&
-      notes[0] &&
+      notes.length && notes[0] &&
       typeof notes[0].note_id === "number" &&
       Array.isArray(notes[0].anchors)
     ) {
@@ -2179,69 +2846,205 @@
     } else {
       notes = parseNotesList(notes);
     }
-
-    var meta = nb.metadata || {};
-    var kernelspec = meta.kernelspec || {};
-    var language =
-      kernelspec.language ||
-      ((meta.language_info || {}).name) ||
-      "python";
-    var cells = nb.cells || [];
     notes = notes.slice();
     resolveNotesCellIds(notes, nb);
     resolveAllNoteMatches(notes);
+    return notes;
+  }
 
-    var nbEmbed = JSON.parse(JSON.stringify(nb));
-    stripStoredNotes(nbEmbed);
-    var exportEmbed = JSON.parse(
-      JSON.stringify(options.exportNotebook || nb)
-    );
-    ensureNotebookCellIds(exportEmbed);
-    stripStoredNotes(exportEmbed);
-    for (var embedIndex = 0; embedIndex < (nbEmbed.cells || []).length; embedIndex++) {
-      var embedCell = nbEmbed.cells[embedIndex];
-      var embedDiff = cellDiffMeta(embedCell);
-      var embedFiltered = embedDiff && embedDiff.variants && embedDiff.variants.filtered;
-      var embedAdditions = additionsOnlyVariant(
-        embedFiltered && !embedFiltered.hidden
-          ? String(embedFiltered.source || "")
-          : sourceText(embedCell),
-        embedFiltered && !embedFiltered.hidden ? embedFiltered : embedDiff
+  function attachGeneratedDiffVariants(notebook) {
+    for (var i = 0; i < ((notebook && notebook.cells) || []).length; i++) {
+      var cell = notebook.cells[i];
+      var diff = cellDiffMeta(cell);
+      var filtered = diff && diff.variants && diff.variants.filtered;
+      var additions = additionsOnlyVariant(
+        filtered && !filtered.hidden ? String(filtered.source || "") : sourceText(cell),
+        filtered && !filtered.hidden ? filtered : diff
       );
-      if (!embedDiff || !embedAdditions) continue;
-      embedDiff.variants = embedDiff.variants || {};
-      embedDiff.variants.additions = {
-        source: embedAdditions.source,
-        status: embedAdditions.diff.status,
-        lines: embedAdditions.diff.lines,
-        inline_runs: embedAdditions.diff.inline_runs,
+      if (!diff || !additions) continue;
+      diff.variants = diff.variants || {};
+      diff.variants.additions = {
+        source: additions.source,
+        status: additions.diff.status,
+        lines: additions.diff.lines,
+        inline_runs: additions.diff.inline_runs,
       };
     }
+  }
 
+  /** Render reusable cell rows without generating another document shell. */
+  function renderNotebookChunk(nb, options) {
+    maxPromptChars = 0;
+    options = options || {};
+    ensureNotebookCellIds(nb);
+    var allCells = nb.cells || [];
+    var startIndex = options.startIndex == null ? 0 : Number(options.startIndex);
+    var endIndex = options.endIndex == null ? allCells.length : Number(options.endIndex);
+    if (!Number.isInteger(startIndex) || !Number.isInteger(endIndex) ||
+        startIndex < 0 || endIndex < startIndex || endIndex > allCells.length) {
+      throw new Error("Invalid notebook chunk range");
+    }
+    var notes = options.notesResolved
+      ? (Array.isArray(options.notes) ? options.notes.slice() : [])
+      : normalizedNotesForNotebook(nb, options.notes);
+    var meta = nb.metadata || {};
+    var kernelspec = meta.kernelspec || {};
+    var language = kernelspec.language || ((meta.language_info || {}).name) || "python";
+    var cells = allCells.slice(startIndex, endIndex);
     var parts = [];
-    for (var i = 0; i < cells.length; i++)
-      parts.push(renderCell(cells[i], i, language, notes));
-    var body = parts.join("\n");
+    var deferredOutputs = Array.isArray(options.deferredOutputs) ? options.deferredOutputs : [];
+    var renderOptions = options.deferHeavyOutputs ? {
+      deferHeavyOutputs: true,
+      heavyOutputThreshold: options.heavyOutputThreshold,
+      deferredOutputs: deferredOutputs,
+      currentCellIndex: null,
+      currentSyntheticOutput: false,
+    } : null;
+    var cellMdHtml = {};
+    var cellProjections = {};
+    var hasFilteredDiffVariant = false;
+    for (var i = 0; i < cells.length; i++) {
+      var originalIndex = startIndex + i;
+      var cell = cells[i];
+      parts.push(renderCell(cell, originalIndex, language, notes, renderOptions));
+      var cellId = cell.id != null ? String(cell.id) : String(originalIndex);
+      var source = sourceText(cell);
+      var cellDiff = cellDiffMeta(cell);
+      var canonicalSource = cell.cell_type === "markdown" && cellDiff && cellDiff.right_source != null
+        ? String(cellDiff.right_source)
+        : source;
+      cellProjections[cellId] = buildSourceProjection(canonicalSource);
+      if (cell.cell_type === "markdown") cellMdHtml[cellId] = markdownToHtml(canonicalSource);
+      if (cellDiff && cellDiff.variants && cellDiff.variants.filtered) {
+        hasFilteredDiffVariant = true;
+      }
+    }
+    var notebook = {
+      nbformat: nb.nbformat,
+      nbformat_minor: nb.nbformat_minor,
+      metadata: JSON.parse(JSON.stringify(nb.metadata || {})),
+      cells: JSON.parse(JSON.stringify(cells)),
+    };
+    deferredOutputs.forEach(function (entry) {
+      var copied = notebook.cells[entry.cellIndex - startIndex];
+      if (!copied) return;
+      if (entry.synthetic) {
+        var syntheticMeta = copied.metadata && copied.metadata[NOTES_META_KEY];
+        if (syntheticMeta) syntheticMeta.output = null;
+      } else if (Array.isArray(copied.outputs) && entry.outputIndex < copied.outputs.length) {
+        copied.outputs[entry.outputIndex] = null;
+      }
+    });
+    stripStoredNotes(notebook);
+    attachGeneratedDiffVariants(notebook);
+    return {
+      version: 1,
+      startIndex: startIndex,
+      endIndex: endIndex,
+      totalCells: allCells.length,
+      html: parts.join("\n"),
+      notebook: notebook,
+      cellMarkdownHtml: cellMdHtml,
+      cellProjections: cellProjections,
+      notes: notes,
+      hasFilteredDiffVariant: hasFilteredDiffVariant,
+      promptChars: maxPromptChars,
+      deferredOutputs: deferredOutputs,
+    };
+  }
+
+  function settingsNotes(settings) {
+    if (settings.notes != null) return settings.notes;
+    if (settings.notesJson != null) return settings.notesJson;
+    return settings["notes.json"];
+  }
+
+  /**
+   * One-object convenience API. `notebook` is the primary/new notebook and
+   * optional `diff` is its old/base notebook. All remaining fields are normal
+   * convertNotebookToHtml options.
+   */
+  function convertSettingsToHtml(settings) {
+    if (!settings || typeof settings !== "object" || Array.isArray(settings))
+      throw new Error("settings must be an object");
+    if (settings.notebook == null) throw new Error("settings.notebook is required");
+    var head = validateNotebook(settings.notebook);
+    var options = {};
+    Object.keys(settings).forEach(function (key) {
+      if (key !== "notebook" && key !== "diff" && key !== "notesJson" && key !== "notes.json")
+        options[key] = settings[key];
+    });
+    options.notes = settingsNotes(settings);
+    if (settings.diff == null) return convertNotebookToHtml(head, options);
+
+    var base = validateNotebook(settings.diff);
+    var notebookDiffApi = typeof require === "function"
+      ? require("./notebook-diff.js")
+      : globalThis.NotebookDiff;
+    if (!notebookDiffApi || typeof notebookDiffApi.mergeNotebooks !== "function")
+      throw new Error("Load notebook-diff.js before converting settings with diff");
+    var baseName = settings.baseName || settings.diffName || "base.ipynb";
+    var headName = settings.headName || settings.sourceName || "notebook.ipynb";
+    var merged = notebookDiffApi.mergeNotebooks(base, head, {
+      baseName: baseName,
+      headName: headName,
+    });
+    var filtered = notebookDiffApi.mergeNotebooks(base, head, {
+      baseName: baseName,
+      headName: headName,
+      ignoreDeletionPatterns: settings.diffIgnoreDeletionPatterns,
+      ignoreAdditionPatterns: settings.diffIgnoreAdditionPatterns,
+    });
+    notebookDiffApi.attachDiffVariant(merged.notebook, filtered.notebook, "filtered");
+    options.title = settings.title ||
+      String(baseName).replace(/\.ipynb$/i, "") + " → " + String(headName).replace(/\.ipynb$/i, "");
+    options.sourceName = settings.sourceName || baseName + " → " + headName;
+    options.exportNotebook = settings.exportNotebook || head;
+    options.exportSourceName = settings.exportSourceName || headName;
+    options.noteStorageKey = settings.noteStorageKey || headName;
+    if (settings.diffInitialMode == null) options.diffInitialMode = "filtered";
+    return convertNotebookToHtml(merged.notebook, options);
+  }
+
+  function convertNotebookToHtml(nb, options) {
+    if (arguments.length === 1 && nb && typeof nb === "object" && !Array.isArray(nb) &&
+        Object.prototype.hasOwnProperty.call(nb, "notebook")) {
+      return convertSettingsToHtml(nb);
+    }
+    options = options || {};
+    var title = options.title != null ? options.title : "notebook";
+    var sourceName = options.sourceName != null ? options.sourceName : "notebook.ipynb";
+    var allowNotes = options.allowNotes !== false;
+    var chunk = renderNotebookChunk(nb, {
+      startIndex: options.startIndex,
+      endIndex: options.endIndex,
+      notes: options.notes,
+      deferHeavyOutputs: options.deferHeavyOutputs,
+      heavyOutputThreshold: options.heavyOutputThreshold,
+      deferredOutputs: options.deferredOutputs,
+    });
+    var notes = chunk.notes;
+    var meta = nb.metadata || {};
+    var nbEmbed = chunk.notebook;
+    var exportEmbed = null;
+    if (!options.omitExportNotebook) {
+      exportEmbed = JSON.parse(
+        JSON.stringify(options.exportNotebook || nb)
+      );
+      ensureNotebookCellIds(exportEmbed);
+      stripStoredNotes(exportEmbed);
+      attachGeneratedDiffVariants(exportEmbed);
+    }
+    var body = chunk.html;
 
     var notesState = notes.map(function (n) {
       var o = noteToJsonObj(n);
       o.note_id = n.note_id;
       return o;
     });
-    var cellMdHtml = {};
-    var cellProjections = {};
-    var hasFilteredDiffVariant = false;
-    for (i = 0; i < cells.length; i++) {
-      var cellId = cells[i].id != null ? String(cells[i].id) : String(i);
-      var src = sourceText(cells[i]);
-      cellProjections[cellId] = buildSourceProjection(src);
-      if (cells[i].cell_type === "markdown")
-        cellMdHtml[cellId] = markdownToHtml(src);
-      var cellDiff = cellDiffMeta(cells[i]);
-      if (cellDiff && cellDiff.variants && cellDiff.variants.filtered) {
-        hasFilteredDiffVariant = true;
-      }
-    }
+    var cellMdHtml = chunk.cellMarkdownHtml;
+    var cellProjections = chunk.cellProjections;
+    var hasFilteredDiffVariant = chunk.hasFilteredDiffVariant;
 
     var bootstrap = {
       notebook: nbEmbed,
@@ -2256,7 +3059,27 @@
       diffHasFilteredVariant: hasFilteredDiffVariant,
       diffInitialMode:
         options.diffInitialMode || (hasFilteredDiffVariant ? "filtered" : "full"),
+      diffExportMode: /^(full|filtered|additions|off)$/.test(options.diffExportMode || "")
+        ? options.diffExportMode
+        : null,
+      diffIgnoreDeletionPatterns: Array.isArray(options.diffIgnoreDeletionPatterns)
+        ? options.diffIgnoreDeletionPatterns.map(String)
+        : [],
+      diffIgnoreAdditionPatterns: Array.isArray(options.diffIgnoreAdditionPatterns)
+        ? options.diffIgnoreAdditionPatterns.map(String)
+        : [],
       hideTallOutputs: options.hideTallOutputs !== false,
+      notesHorizontalGap: normalizeNotesHorizontalGap(options.notesHorizontalGap),
+      noteConnectorThickness: normalizeNoteConnectorThickness(options.noteConnectorThickness),
+      noteFocusHighlighting: options.noteFocusHighlighting === true,
+      autoColorNotes: options.autoColorNotes === true,
+      deferredOutputs: chunk.deferredOutputs.map(function (entry) {
+        return { id: entry.id, cellId: entry.cellId, outputIndex: entry.outputIndex, height: entry.height };
+      }),
+      // One-based notebook cell number.  The embedded viewer positions itself
+      // before its first visible load, so callers do not need an open-then-
+      // scroll sequence.
+      initialCellNumber: Number(options.initialCellNumber) || null,
     };
     var bootstrapJson = JSON.stringify(bootstrap).replace(/<\//g, "<\\/");
 
@@ -2282,6 +3105,14 @@
       meta[NOTES_META_KEY] &&
       meta[NOTES_META_KEY].diff &&
       meta[NOTES_META_KEY].diff.generated;
+    var notebookDiffBoot = "";
+    if (notebookDiff) {
+      var notebookDiffApi = typeof require === "function"
+        ? require("./notebook-diff.js")
+        : globalThis.NotebookDiff;
+      notebookDiffBoot = String((notebookDiffApi && notebookDiffApi.source) || "")
+        .replace(/<\/script/gi, "<\\/script");
+    }
     return (
       "<!DOCTYPE html>\n" +
       '<html lang="en">\n' +
@@ -2301,7 +3132,8 @@
       CONTINUOUS_CELL_FLOW_CSS +
       "\n::highlight(pending-note-selections){background:rgba(255,229,102,.72);color:inherit}" +
       (notebookDiff ? DIFF_EXTRA_CSS : "") +
-      (maxPromptChars ? "\n:root{--prompt-chars:" + maxPromptChars + "}" : "") +
+      "\n:root{--notes-horizontal-gap:" + normalizeNotesHorizontalGap(options.notesHorizontalGap) + "rem;--note-connector-thickness:" + normalizeNoteConnectorThickness(options.noteConnectorThickness) + "rem}" +
+      (chunk.promptChars ? "\n:root{--prompt-chars:" + chunk.promptChars + "}" : "") +
       "</style>\n" +
       "</head>\n" +
       "<body" + (allowNotes ? "" : ' data-allow-notes="false"') + ">\n" +
@@ -2353,6 +3185,9 @@
       '<div id="attach-pick-banner" class="attach-pick-banner" role="status" aria-live="polite" hidden>\n' +
       '  Click a note card to attach the selection · Esc to cancel\n' +
       "</div>\n\n" +
+      '<div id="cell-range-pick-banner" class="attach-pick-banner cell-range-pick-banner" role="status" aria-live="polite" hidden>\n' +
+      '  Click the first cell in the range · Esc to cancel\n' +
+      "</div>\n\n" +
       '<div id="placement-modal" class="modal-backdrop placement-modal-backdrop" role="dialog" aria-modal="true">\n' +
       '  <div class="modal placement-modal">\n' +
       '    <h2 id="placement-modal-title">Other anchor types</h2>\n' +
@@ -2364,6 +3199,7 @@
       '      <label><input type="radio" name="placement-only" id="place-only-below" value="below"> Below this line</label>\n' +
       '      <label><input type="radio" name="placement-only" id="place-only-cell-above" value="cell-above"> Above this cell</label>\n' +
       '      <label><input type="radio" name="placement-only" id="place-only-cell-below" value="cell-below"> Below this cell</label>\n' +
+      '      <label><input type="radio" name="placement-only" id="place-only-cell-range" value="cell-range"> Cell range</label>\n' +
       "    </div>\n" +
       '    <div class="preview" id="placement-preview" style="margin-top:0.55rem"></div>\n' +
       '    <div class="actions">\n' +
@@ -2420,6 +3256,8 @@
       '    <label for="note-color">Color</label>\n' +
       '    <div class="row">\n' +
       '      <input type="color" id="note-color" value="#ffe566">\n' +
+      '      <button type="button" id="note-color-auto" hidden>Reset to automatic</button>\n' +
+      '      <span class="hint" id="note-color-mode">Stored color</span>\n' +
       "    </div>\n" +
       '    <label for="note-opacity">Highlight opacity (<span id="note-opacity-val">70.0%</span>)</label>\n' +
       '    <div class="row">\n' +
@@ -2468,6 +3306,9 @@
       "<script>\n" +
       removeMathBoot +
       "\n</script>\n" +
+      (notebookDiff
+        ? "<script>\n" + notebookDiffBoot + "\n</script>\n"
+        : "") +
       "<script>\n" +
       INTERACTIVE_JS_WITH_DIFF_SUPPORT +
       "\n</script>\n" +
@@ -2503,6 +3344,9 @@
 
   return {
     convertNotebookToHtml: convertNotebookToHtml,
+    convertSettingsToHtml: convertSettingsToHtml,
+    renderNotebookChunk: renderNotebookChunk,
+    normalizeNotebookNotes: normalizedNotesForNotebook,
     makeHtmlSelfContained: makeHtmlSelfContained,
     parseNotesList: parseNotesList,
     notesFromNotebook: notesFromNotebook,
@@ -2535,10 +3379,14 @@ if (typeof require !== "undefined" && typeof module !== "undefined" && require.m
     function usage() {
       process.stderr.write(
         "Usage: node ipynb-to-html.js notebook.ipynb [-o out.html] [--title T] [--notes notes.json]\n" +
+          "       node ipynb-to-html.js --settings settings.json [-o out.html]\n" +
+          "       node ipynb-to-html.js settings.json [-o out.html]\n" +
           "       [--readonly-notes] [--source-name NAME] [--export-notebook file.ipynb]\n" +
           "       [--export-source-name NAME] [--note-storage-key KEY]\n" +
+          "       [--diff base.ipynb]\n" +
           "       [--diff-initial-mode full|filtered|additions|off]\n" +
-          "       [--hide-tall-outputs | --no-hide-tall-outputs]\n"
+          "       [--hide-tall-outputs | --no-hide-tall-outputs]\n" +
+          "Settings JSON: {\"notebook\":\"new.ipynb\",\"diff\":\"base.ipynb\",\"notes\":\"notes.json\"}\n"
       );
     }
 
@@ -2550,6 +3398,8 @@ if (typeof require !== "undefined" && typeof module !== "undefined" && require.m
     function parseArgs(argv) {
       var args = {
         notebook: null,
+        settings: null,
+        diff: null,
         output: null,
         title: null,
         notes: null,
@@ -2572,6 +3422,12 @@ if (typeof require !== "undefined" && typeof module !== "undefined" && require.m
           i++;
         } else if (a === "--notes") {
           args.notes = requireValue(a, argv, i);
+          i++;
+        } else if (a === "--settings") {
+          args.settings = requireValue(a, argv, i);
+          i++;
+        } else if (a === "--diff") {
+          args.diff = requireValue(a, argv, i);
           i++;
         } else if (a === "--readonly-notes") {
           args.readonlyNotes = true;
@@ -2610,8 +3466,56 @@ if (typeof require !== "undefined" && typeof module !== "undefined" && require.m
         }
         i++;
       }
-      if (!args.notebook) throw new Error("notebook path required");
+      // A JSON positional argument is a shorthand for --settings. A notebook
+      // has always been required to use the .ipynb suffix, so this is
+      // unambiguous with the original command form.
+      if (!args.settings && args.notebook && /\.json$/i.test(args.notebook)) {
+        args.settings = args.notebook;
+        args.notebook = null;
+      }
+      if (!args.notebook && !args.settings) throw new Error("notebook path or --settings required");
       return args;
+    }
+
+    function loadSettings(value) {
+      var source = String(value || "").trim();
+      var label = "settings";
+      var baseDir = process.cwd();
+      var data;
+      try {
+        if (source.charAt(0) === "{") {
+          data = JSON.parse(source);
+        } else {
+          if (!fs.existsSync(source)) throw new Error("Settings file not found: " + source);
+          var st = fs.statSync(source);
+          if (!st.isFile()) throw new Error("Settings path is not a file: " + source);
+          label = source;
+          baseDir = path.dirname(path.resolve(source));
+          data = JSON.parse(fs.readFileSync(source, "utf8"));
+        }
+      } catch (e) {
+        if (/^(Settings file not found|Settings path is not a file):/.test(e.message)) throw e;
+        throw new Error("Invalid settings JSON in " + label + ": " + e.message);
+      }
+      if (!data || typeof data !== "object" || Array.isArray(data))
+        throw new Error("Settings JSON must be an object");
+
+      function settingPath(raw, name) {
+        if (raw == null || raw === false) return null;
+        if (raw === true && name === "notes") raw = "notes.json";
+        if (typeof raw !== "string" || !raw.trim())
+          throw new Error("settings." + name + " must be a non-empty path string");
+        return path.isAbsolute(raw) ? raw : path.resolve(baseDir, raw);
+      }
+
+      var notesValue = data.notes;
+      if (notesValue == null) notesValue = data.notesJson;
+      if (notesValue == null) notesValue = data["notes.json"];
+      return {
+        notebook: settingPath(data.notebook, "notebook"),
+        diff: settingPath(data.diff, "diff"),
+        notes: settingPath(notesValue, "notes"),
+      };
     }
 
     function loadNotesFile(p) {
@@ -2641,18 +3545,30 @@ if (typeof require !== "undefined" && typeof module !== "undefined" && require.m
     var exitCode = 0;
     try {
       var args = parseArgs(process.argv.slice(2));
+      if (args.settings != null) {
+        var settings = loadSettings(args.settings);
+        if (args.notebook == null) args.notebook = settings.notebook;
+        if (args.diff == null) args.diff = settings.diff;
+        if (args.notes == null) args.notes = settings.notes;
+      }
+      if (!args.notebook) throw new Error("settings.notebook is required");
       var nbPath = args.notebook;
       var nb = loadNotebook(nbPath);
       var notes = args.notes != null ? loadNotesFile(args.notes) : [];
+      var ext = path.extname(nbPath);
       var outPath;
       if (args.output != null) {
         outPath = args.output;
       } else {
-        var ext = path.extname(nbPath);
-        outPath =
-          ext.toLowerCase() === ".ipynb"
+        if (args.diff != null) {
+          var diffStem = path.basename(args.diff, path.extname(args.diff));
+          var notebookStem = path.basename(nbPath, ext);
+          outPath = path.join(path.dirname(nbPath), diffStem + "__diff__" + notebookStem + ".html");
+        } else {
+          outPath = ext.toLowerCase() === ".ipynb"
             ? nbPath.slice(0, -ext.length) + ".html"
             : nbPath + ".html";
+        }
       }
       var title =
         args.title != null
@@ -2665,6 +3581,32 @@ if (typeof require !== "undefined" && typeof module !== "undefined" && require.m
         allowNotes: !args.readonlyNotes,
         hideTallOutputs: args.hideTallOutputs,
       };
+      if (args.diff != null) {
+        var base = loadNotebook(args.diff);
+        var NotebookDiff = require("./notebook-diff.js");
+        var baseName = path.basename(args.diff);
+        var headName = path.basename(nbPath);
+        var merged = NotebookDiff.mergeNotebooks(base, nb, {
+          baseName: baseName,
+          headName: headName,
+        });
+        var filtered = NotebookDiff.mergeNotebooks(base, nb, {
+          baseName: baseName,
+          headName: headName,
+        });
+        NotebookDiff.attachDiffVariant(merged.notebook, filtered.notebook, "filtered");
+        convertOptions.title = args.title != null
+          ? args.title
+          : path.basename(args.diff, path.extname(args.diff)) + " → " + path.basename(nbPath, ext);
+        convertOptions.sourceName = args.sourceName != null
+          ? args.sourceName
+          : baseName + " → " + headName;
+        convertOptions.exportNotebook = nb;
+        convertOptions.exportSourceName = args.exportSourceName || headName;
+        convertOptions.noteStorageKey = args.noteStorageKey || headName;
+        if (args.diffInitialMode == null) convertOptions.diffInitialMode = "filtered";
+        nb = merged.notebook;
+      }
       if (args.exportNotebook != null) {
         convertOptions.exportNotebook = loadNotebook(args.exportNotebook);
       }

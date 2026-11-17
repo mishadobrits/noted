@@ -1,8 +1,9 @@
 /**
  * Merge two Jupyter notebooks into one unified notebook for the diff viewer.
  *
- * Alignment: preserve shared cell IDs, else equal source (+ cell_type) via LCS,
- * including cells recreated with a different ID.
+ * Alignment: cell type, source similarity, and notebook order. Jupyter cell
+ * IDs are deliberately ignored because copies of the same notebook can have
+ * regenerated or missing IDs.
  * Outputs become separate synthetic cells so the existing MIME renderer is reused.
  * Diff chrome metadata (line statuses and inline runs) lives on
  * cell.metadata.ipynb_to_html.diff. Diff decoration is never stored as a note.
@@ -14,10 +15,12 @@
  * Browser: NotebookDiff global. Node: module.exports.
  */
 (function (root, factory) {
+  var api = factory(root);
+  api.source = "globalThis.NotebookDiff=(" + factory.toString() + ")(globalThis);";
   if (typeof module === "object" && module.exports) {
-    module.exports = factory(root);
+    module.exports = api;
   } else {
-    root.NotebookDiff = factory(root);
+    root.NotebookDiff = api;
   }
 })(typeof globalThis !== "undefined" ? globalThis : this, function (root) {
   "use strict";
@@ -70,8 +73,6 @@
   }
 
   function alignKey(cell) {
-    var id = cellIdOf(cell);
-    if (id) return "id:" + id;
     return "src:" + fnv1a(contentKey(cell)) + ":" + contentKey(cell).length;
   }
 
@@ -115,6 +116,134 @@
       j++;
     }
     return ops;
+  }
+
+  function cellMatchProfile(cell) {
+    var source = sourceText(cell);
+    var normalized = source.replace(/\s+/g, " ").trim().toLowerCase();
+    var tokens = normalized.match(/[A-Za-z\u0400-\u04ff0-9_]+|[^\s]/g) || [];
+    var counts = Object.create(null);
+    for (var i = 0; i < tokens.length; i++) {
+      counts[tokens[i]] = (counts[tokens[i]] || 0) + 1;
+    }
+    var compact = normalized.replace(/\s+/g, "");
+    var bigrams = Object.create(null);
+    for (i = 0; i + 1 < compact.length; i++) {
+      var bigram = compact.slice(i, i + 2);
+      bigrams[bigram] = (bigrams[bigram] || 0) + 1;
+    }
+    return {
+      cell: cell,
+      type: (cell && cell.cell_type) || "",
+      source: source,
+      normalized: normalized,
+      tokenCounts: counts,
+      tokenCount: tokens.length,
+      bigramCounts: bigrams,
+      bigramCount: Math.max(0, compact.length - 1),
+    };
+  }
+
+  function multisetSimilarity(left, leftCount, right, rightCount) {
+    if (!leftCount || !rightCount) return 0;
+    var keys = Object.keys(left);
+    var common = 0;
+    for (var i = 0; i < keys.length; i++) {
+      var token = keys[i];
+      if (right[token]) common += Math.min(left[token], right[token]);
+    }
+    return (2 * common) / (leftCount + rightCount);
+  }
+
+  function sourceSimilarity(a, b) {
+    if (a.normalized === b.normalized) return 1;
+    var tokens = multisetSimilarity(
+      a.tokenCounts, a.tokenCount, b.tokenCounts, b.tokenCount
+    );
+    var characters = multisetSimilarity(
+      a.bigramCounts, a.bigramCount, b.bigramCounts, b.bigramCount
+    );
+    return tokens * 0.3 + characters * 0.7;
+  }
+
+  function cellMatchScore(a, b) {
+    if (a.type !== b.type) return -Infinity;
+    if (a.source === b.source) return 12;
+    if (a.normalized === b.normalized) return 10;
+    // A small structural score lets a fully rewritten cell remain paired with
+    // its position. Strong content matches still dominate and expose inserted
+    // cells as gaps instead of shifting the rest of the notebook.
+    return 0.5 + 7 * sourceSimilarity(a, b);
+  }
+
+  /**
+   * Global, order-preserving cell alignment that never reads cell.id.
+   * "equal" means that two cells are paired for diffing; their sources may
+   * still differ and will be compared by buildPairCell.
+   */
+  function alignNotebookCells(baseCells, headCells) {
+    baseCells = Array.isArray(baseCells) ? baseCells : [];
+    headCells = Array.isArray(headCells) ? headCells : [];
+    var base = baseCells.map(cellMatchProfile);
+    var head = headCells.map(cellMatchProfile);
+    var n = base.length;
+    var m = head.length;
+    var gap = -2;
+    var dp = new Array(n + 1);
+    var trace = new Array(n + 1);
+    var i;
+    var j;
+    for (i = 0; i <= n; i++) {
+      dp[i] = new Array(m + 1);
+      trace[i] = new Array(m + 1);
+    }
+    dp[0][0] = 0;
+    for (i = 1; i <= n; i++) {
+      dp[i][0] = i * gap;
+      trace[i][0] = "delete";
+    }
+    for (j = 1; j <= m; j++) {
+      dp[0][j] = j * gap;
+      trace[0][j] = "insert";
+    }
+    for (i = 1; i <= n; i++) {
+      for (j = 1; j <= m; j++) {
+        var pairScore = cellMatchScore(base[i - 1], head[j - 1]);
+        var paired = pairScore === -Infinity ? -Infinity : dp[i - 1][j - 1] + pairScore;
+        var deleted = dp[i - 1][j] + gap;
+        var inserted = dp[i][j - 1] + gap;
+        // Prefer a valid pair on ties. This keeps entirely rewritten cells
+        // attached to their structural position without consulting IDs.
+        if (paired >= deleted && paired >= inserted) {
+          dp[i][j] = paired;
+          trace[i][j] = "equal";
+        } else if (deleted >= inserted) {
+          dp[i][j] = deleted;
+          trace[i][j] = "delete";
+        } else {
+          dp[i][j] = inserted;
+          trace[i][j] = "insert";
+        }
+      }
+    }
+    var reversed = [];
+    i = n;
+    j = m;
+    while (i > 0 || j > 0) {
+      var type = trace[i][j];
+      if (type === "equal") {
+        reversed.push({ type: type, ai: i - 1, bi: j - 1 });
+        i--;
+        j--;
+      } else if (type === "delete") {
+        reversed.push({ type: type, ai: i - 1, bi: -1 });
+        i--;
+      } else {
+        reversed.push({ type: "insert", ai: -1, bi: j - 1 });
+        j--;
+      }
+    }
+    return reversed.reverse();
   }
 
   function splitLines(text) {
@@ -731,6 +860,14 @@
     if (rightSource != null) meta.diff.right_source = String(rightSource);
   }
 
+  function setMarkdownDiffSources(cell, baseSource, headSource) {
+    var diff = ensureMeta(cell).diff;
+    if (!diff) return;
+    diff.markdown = true;
+    diff.base_source = String(baseSource == null ? "" : baseSource);
+    diff.right_source = String(headSource == null ? "" : headSource);
+  }
+
   function stableMergedId(kind, baseCell, headCell, extra) {
     var bid = baseCell ? cellIdOf(baseCell) : "";
     var hid = headCell ? cellIdOf(headCell) : "";
@@ -1002,6 +1139,10 @@
       }
     }
 
+    if (merged.cell_type === "markdown") {
+      setMarkdownDiffSources(merged, baseSrc, headSrc);
+    }
+
     return { cell: merged, notes: notes, outputCells: outCells };
   }
 
@@ -1023,6 +1164,9 @@
     // source explicitly as well: the interactive viewer redraws from this
     // field in "new notebook" and diff-off modes.
     setDiffMeta(c, side, statuses, null, side === "add" ? src : null);
+    if (c.cell_type === "markdown") {
+      setMarkdownDiffSources(c, side === "del" ? src : "", side === "add" ? src : "");
+    }
     // Wholly add/del: background only — no per-line tint notes
     var notes = [];
     var outCells = [];
@@ -1068,22 +1212,7 @@
       ),
     };
 
-    var baseKeys = baseCells.map(function (cell) {
-      return { id: cellIdOf(cell), content: contentKey(cell) };
-    });
-    var headKeys = headCells.map(function (cell) {
-      return { id: cellIdOf(cell), content: contentKey(cell) };
-    });
-    var baseIds = new Set(baseKeys.map(function (key) { return key.id; }));
-    var sharedIds = new Set(headKeys.filter(function (key) {
-      return key.id && baseIds.has(key.id);
-    }).map(function (key) { return key.id; }));
-    var ops = diffSequences(baseKeys, headKeys, function (a, b) {
-      if (a.id && a.id === b.id) return true;
-      // A duplicate source must not take the place of a surviving cell ID.
-      if (sharedIds.has(a.id) || sharedIds.has(b.id)) return false;
-      return a.content === b.content;
-    });
+    var ops = alignNotebookCells(baseCells, headCells);
 
     var cells = [];
     var notes = [];
@@ -1113,6 +1242,17 @@
       }
     }
 
+    function setAlignmentIndices(builtPart, baseIndex, headIndex, role) {
+      if (!builtPart) return;
+      var parts = [builtPart.cell].concat(builtPart.outputCells || []);
+      for (var pi = 0; pi < parts.length; pi++) {
+        var meta = ensureMeta(parts[pi]);
+        if (baseIndex >= 0) meta.base_cell_index = baseIndex;
+        if (headIndex >= 0) meta.head_cell_index = headIndex;
+        meta.alignment_role = role || "primary";
+      }
+    }
+
     function takeId(cell) {
       var id = cellIdOf(cell) || cell.id;
       if (!id || seenIds[id]) {
@@ -1135,6 +1275,7 @@
           var addedMarkdown = buildSideCell(headCell, "add", mergeOptions);
           ensureMeta(removedMarkdown.cell).diff.nav_target = false;
           setNewNotebookNoteTarget(removedMarkdown, headCell, "above");
+          setAlignmentIndices(removedMarkdown, op.ai, op.bi, "removed");
           takeId(removedMarkdown.cell);
           cells.push(removedMarkdown.cell);
           for (var rmo = 0; rmo < removedMarkdown.outputCells.length; rmo++) {
@@ -1154,6 +1295,7 @@
       if (op.type !== "delete" && op.bi != null) {
         setNewNotebookNoteTarget(built, headCells[op.bi], "above");
       }
+      setAlignmentIndices(built, op.ai, op.bi);
       takeId(built.cell);
       cells.push(built.cell);
       for (var ni = 0; ni < built.notes.length; ni++) notes.push(built.notes[ni]);
@@ -1193,13 +1335,22 @@
   // changing the primary diff algorithm or its inline runs.
   function attachDiffVariant(primaryNotebook, variantNotebook, name) {
     if (!primaryNotebook || !variantNotebook || !name) return primaryNotebook;
-    var variantById = Object.create(null);
+    function variantKey(cell) {
+      var meta = cell && cell.metadata && cell.metadata[META_KEY] || {};
+      var synthetic = meta.synthetic === "output"
+        ? ":out:" + String(meta.output_index) + ":" + (meta.from_right ? "right" : "left")
+        : ":cell";
+      return String(meta.base_cell_index == null ? "" : meta.base_cell_index) + ":" +
+        String(meta.head_cell_index == null ? "" : meta.head_cell_index) + ":" +
+        String(meta.alignment_role || "primary") + synthetic;
+    }
+    var variantByPosition = Object.create(null);
     (variantNotebook.cells || []).forEach(function (cell) {
-      if (cell && cell.id != null) variantById[String(cell.id)] = cell;
+      if (cell) variantByPosition[variantKey(cell)] = cell;
     });
     (primaryNotebook.cells || []).forEach(function (cell) {
-      if (!cell || cell.id == null) return;
-      var variant = variantById[String(cell.id)];
+      if (!cell) return;
+      var variant = variantByPosition[variantKey(cell)];
       var primaryMeta = ensureMeta(cell);
       primaryMeta.diff = primaryMeta.diff || {};
       primaryMeta.diff.variants = primaryMeta.diff.variants || {};
@@ -1218,6 +1369,50 @@
     return primaryNotebook;
   }
 
+  function remapNotesBetweenNotebooks(notes, currentNotebook, nextNotebook) {
+    if (!Array.isArray(notes) || !currentNotebook || !nextNotebook) return notes;
+    var currentCells = Array.isArray(currentNotebook.cells) ? currentNotebook.cells : [];
+    var nextCells = Array.isArray(nextNotebook.cells) ? nextNotebook.cells : [];
+    var operations = alignNotebookCells(currentCells, nextCells);
+    var nextIdByCurrentId = Object.create(null);
+
+    function nearestNextCell(operationIndex) {
+      var index;
+      for (index = operationIndex + 1; index < operations.length; index++) {
+        if (operations[index].bi >= 0) return nextCells[operations[index].bi];
+      }
+      for (index = operationIndex - 1; index >= 0; index--) {
+        if (operations[index].bi >= 0) return nextCells[operations[index].bi];
+      }
+      return null;
+    }
+
+    operations.forEach(function (operation, operationIndex) {
+      if (operation.ai < 0) return;
+      var currentCell = currentCells[operation.ai];
+      var nextCell = operation.bi >= 0
+        ? nextCells[operation.bi]
+        : nearestNextCell(operationIndex);
+      var currentId = cellIdOf(currentCell);
+      var nextId = cellIdOf(nextCell);
+      if (currentId && nextId) nextIdByCurrentId[currentId] = nextId;
+    });
+
+    var remapped = cloneJson(notes);
+    remapped.forEach(function (note) {
+      (note.anchors || []).forEach(function (anchor) {
+        var mapped = anchor.cell_id != null
+          ? nextIdByCurrentId[String(anchor.cell_id)]
+          : null;
+        if (mapped) anchor.cell_id = mapped;
+      });
+      if (note.cell_id != null && nextIdByCurrentId[String(note.cell_id)]) {
+        note.cell_id = nextIdByCurrentId[String(note.cell_id)];
+      }
+    });
+    return remapped;
+  }
+
   return {
     META_KEY: META_KEY,
     COLOR_DEL: COLOR_DEL,
@@ -1229,8 +1424,10 @@
     mergeNotebooks: mergeNotebooks,
     mergeLines: mergeLines,
     diffSequences: diffSequences,
+    alignNotebookCells: alignNotebookCells,
     alignKey: alignKey,
     sourceText: sourceText,
     outputAnnotatableText: outputAnnotatableText,
+    remapNotesBetweenNotebooks: remapNotesBetweenNotebooks,
   };
 });

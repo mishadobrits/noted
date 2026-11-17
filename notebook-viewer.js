@@ -62,6 +62,24 @@ async function makeHtmlSelfContained(html) {
 
   const state = window.__IPYNB_TO_HTML__;
   if (!state) return;
+  function normalizeNotesHorizontalGap(value) {
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed)) return 5.125;
+    return Math.max(0.5, Math.min(8, Math.round(parsed * 8) / 8));
+  }
+  function normalizeNoteConnectorThickness(value) {
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed)) return 0.140625;
+    return Math.max(0.0625, Math.min(0.5, Math.round(parsed * 64) / 64));
+  }
+  state.notesHorizontalGap = normalizeNotesHorizontalGap(state.notesHorizontalGap);
+  state.noteConnectorThickness = normalizeNoteConnectorThickness(state.noteConnectorThickness);
+  state.noteFocusHighlighting = state.noteFocusHighlighting === true;
+  state.autoColorNotes = state.autoColorNotes === true;
+  if (document.documentElement.style && document.documentElement.style.setProperty) {
+    document.documentElement.style.setProperty("--notes-horizontal-gap", state.notesHorizontalGap + "rem");
+    document.documentElement.style.setProperty("--note-connector-thickness", state.noteConnectorThickness + "rem");
+  }
   const notesLocked = state.allowNotes === false;
   if (notesLocked) document.body.setAttribute("data-allow-notes", "false");
 
@@ -73,6 +91,59 @@ async function makeHtmlSelfContained(html) {
   };
 
   function notes() { return state.notes; }
+
+  let selectedNoteId = null;
+  let hoveredNoteId = null;
+
+  function applySelectedNoteVisuals() {
+    const activeNoteId = state.noteFocusHighlighting
+      ? (hoveredNoteId != null ? hoveredNoteId : selectedNoteId)
+      : null;
+    document.body.classList.toggle("note-selection-active", activeNoteId != null);
+    document.querySelectorAll(".note-connector-group.is-selected").forEach(function (el) {
+      el.classList.remove("is-selected");
+    });
+    document.querySelectorAll(".between-cells-mark.is-selected").forEach(function (el) {
+      el.classList.remove("is-selected");
+    });
+    document.querySelectorAll(".cell.note-range-selected").forEach(function (el) {
+      el.classList.remove("note-range-selected");
+      el.style.removeProperty("--selected-note-color");
+    });
+    if (activeNoteId == null) return;
+    document.querySelectorAll('.note-connector-group[data-note="' + CSS.escape(String(activeNoteId)) + '"]').forEach(function (el) {
+      el.classList.add("is-selected");
+    });
+    document.querySelectorAll('.between-cells-mark[data-note="' + CSS.escape(String(activeNoteId)) + '"]').forEach(function (el) {
+      el.classList.add("is-selected");
+    });
+    const note = notes().find(function (item) { return String(item.note_id) === String(activeNoteId); });
+    if (!note) {
+      if (hoveredNoteId != null) hoveredNoteId = null;
+      else selectedNoteId = null;
+      document.body.classList.remove("note-selection-active");
+      return;
+    }
+    const color = safeHexColor(note.color);
+    const norm = normalizeNote(note, note.note_id);
+    (norm.anchors || []).forEach(function (anchor) {
+      const range = normalizedCellRange(anchor);
+      if (!range) return;
+      for (let index = range.start; index <= range.end; index++) {
+        const cell = state.notebook.cells[index];
+        if (!cell || cell.id == null) continue;
+        const section = document.querySelector('section.cell[data-cell-id="' + CSS.escape(String(cell.id)) + '"]');
+        if (!section) continue;
+        section.classList.add("note-range-selected");
+        section.style.setProperty("--selected-note-color", color);
+      }
+    });
+  }
+
+  function selectNote(noteId) {
+    selectedNoteId = state.noteFocusHighlighting && noteId != null ? String(noteId) : null;
+    applySelectedNoteVisuals();
+  }
 
 
   function generateCellId() {
@@ -111,8 +182,325 @@ async function makeHtmlSelfContained(html) {
     return cell && cell.id != null ? String(cell.id) : null;
   }
 
+  function scrollToInitialCell() {
+    const number = Math.trunc(Number(state.initialCellNumber));
+    if (!(number >= 1)) return null;
+    const rows = document.querySelectorAll("#cells-stack .cell-row");
+    const target = rows[number - 1];
+    if (!target) return null;
+    const top = target.getBoundingClientRect().top + window.pageYOffset - 12;
+    window.scrollTo(0, Math.max(0, top));
+    return target;
+  }
+
+  const lifecycleStartedAt = performance.now();
+  let resolveInitialViewReady;
+  let resolveDocumentComplete;
+  const lifecycle = {
+    version: 1,
+    initial: null,
+    complete: null,
+    initialViewReady: new Promise(function (resolve) { resolveInitialViewReady = resolve; }),
+    documentComplete: new Promise(function (resolve) { resolveDocumentComplete = resolve; })
+  };
+  state.lifecycle = lifecycle;
+
+  function readinessFrame(callback) {
+    let called = false;
+    let frame = 0;
+    const timer = setTimeout(run, 100);
+    function run() {
+      if (called) return;
+      called = true;
+      clearTimeout(timer);
+      if (frame && typeof cancelAnimationFrame === "function") cancelAnimationFrame(frame);
+      callback();
+    }
+    if (typeof requestAnimationFrame === "function") frame = requestAnimationFrame(run);
+  }
+
+  function readinessRows() {
+    return Array.from(document.querySelectorAll("#cells-stack .cell-row"));
+  }
+
+  function readinessVisibleRows(rows, target) {
+    const height = window.innerHeight || document.documentElement.clientHeight || 0;
+    const visible = rows.filter(function (row) {
+      const rect = row.getBoundingClientRect();
+      return rect.bottom > 0 && rect.top < height;
+    });
+    if (target && visible.indexOf(target) < 0) visible.push(target);
+    return visible;
+  }
+
+  function readinessImages(rows) {
+    const images = [];
+    rows.forEach(function (row) {
+      row.querySelectorAll("img").forEach(function (image) { images.push(image); });
+    });
+    return images;
+  }
+
+  function waitForReadinessImages(images, timeoutMs) {
+    const pending = images.map(function (image) {
+      if (typeof image.decode === "function") {
+        return image.decode().then(function () {}, function () {});
+      }
+      if (image.complete) return Promise.resolve();
+      return new Promise(function (resolve) {
+        image.addEventListener("load", resolve, { once: true });
+        image.addEventListener("error", resolve, { once: true });
+      });
+    });
+    if (!pending.length) return Promise.resolve(false);
+    return Promise.race([
+      Promise.all(pending).then(function () { return false; }),
+      new Promise(function (resolve) { setTimeout(function () { resolve(true); }, timeoutMs); })
+    ]);
+  }
+
+  function waitForVisibleFonts(rows, timeoutMs) {
+    if (!document.fonts || typeof document.fonts.load !== "function" || typeof getComputedStyle !== "function") {
+      return Promise.resolve(false);
+    }
+    const samples = Object.create(null);
+    rows.forEach(function (row) {
+      const nodes = [row].concat(Array.from(row.querySelectorAll(".md-rendered, pre, code, .output-row, .tex-math, .katex, .note-card")));
+      nodes.forEach(function (node) {
+        const text = String(node.textContent || "").trim();
+        if (!text) return;
+        const font = String(getComputedStyle(node).font || "").trim();
+        if (!font) return;
+        samples[font] = String(samples[font] || "") + text.slice(0, 64);
+      });
+    });
+    const pending = Object.keys(samples).map(function (font) {
+      return document.fonts.load(font, samples[font].slice(0, 128)).then(function () {}, function () {});
+    });
+    if (!pending.length) return Promise.resolve(false);
+    return Promise.race([
+      Promise.all(pending).then(function () { return false; }),
+      new Promise(function (resolve) { setTimeout(function () { resolve(true); }, timeoutMs); })
+    ]);
+  }
+
+  function waitForStableVisibleLayout(rows, timeoutMs) {
+    return new Promise(function (resolve) {
+      let previous = "";
+      let stableFrames = 0;
+      const started = performance.now();
+      function sample() {
+        const signature = rows.map(function (row) {
+          if (!row.isConnected) return "removed";
+          const rect = row.getBoundingClientRect();
+          return [rect.top, rect.width, rect.height].map(function (value) {
+            return Math.round(value * 10) / 10;
+          }).join(":");
+        }).join("|");
+        stableFrames = signature === previous ? stableFrames + 1 : 0;
+        previous = signature;
+        if (stableFrames >= 2 || performance.now() - started >= timeoutMs) {
+          resolve(performance.now() - started >= timeoutMs);
+          return;
+        }
+        readinessFrame(sample);
+      }
+      readinessFrame(sample);
+    });
+  }
+
+  let stopInitialLayoutPin = null;
+  let activeViewportJump = null;
+  let noteGeometryRefreshPending = false;
+  let noteGeometryObserver = null;
+  let noteGeometrySizes = new WeakMap();
+
+  function refreshNoteGeometry() {
+    if (noteGeometryRefreshPending) return;
+    noteGeometryRefreshPending = true;
+    readinessFrame(function () {
+      noteGeometryRefreshPending = false;
+      // Output collapsing can change a row's height, so settle it before
+      // measuring between-cell bars, note cards, and their connectors.
+      syncTallOutputs();
+      placeBetweenCellMarkers();
+      layoutNoteCards();
+      if (
+        activeViewportJump &&
+        activeViewportJump.el &&
+        activeViewportJump.el.isConnected &&
+        performance.now() < activeViewportJump.until
+      ) {
+        scrollViewportToElement(activeViewportJump.el);
+      }
+    });
+  }
+
+  function observeNoteGeometry() {
+    if (noteGeometryObserver) noteGeometryObserver.disconnect();
+    noteGeometryObserver = null;
+    noteGeometrySizes = new WeakMap();
+    if (typeof ResizeObserver !== "function") return;
+    const rows = readinessRows();
+    noteGeometryObserver = new ResizeObserver(function (entries) {
+      let changed = false;
+      entries.forEach(function (entry) {
+        const rect = entry.contentRect || entry.target.getBoundingClientRect();
+        const next = [Math.round(rect.width * 10) / 10, Math.round(rect.height * 10) / 10];
+        const previous = noteGeometrySizes.get(entry.target);
+        noteGeometrySizes.set(entry.target, next);
+        // The first delivery is also useful: it runs after the browser's
+        // initial layout and catches a reflow that happened before observing.
+        if (!previous || previous[0] !== next[0] || previous[1] !== next[1]) changed = true;
+      });
+      if (changed) refreshNoteGeometry();
+    });
+    rows.forEach(function (row) { noteGeometryObserver.observe(row); });
+  }
+
+  function pinInitialTarget(target, rowsBeforeTarget) {
+    if (!target || !rowsBeforeTarget.length || typeof ResizeObserver !== "function") return;
+    const targetTop = target.getBoundingClientRect().top;
+    let stopped = false;
+    let timeout = 0;
+    const observer = new ResizeObserver(function () {
+      if (stopped || !target.isConnected) return;
+      const delta = target.getBoundingClientRect().top - targetTop;
+      if (Math.abs(delta) >= 0.5) window.scrollBy(0, delta);
+    });
+    rowsBeforeTarget.forEach(function (row) { observer.observe(row); });
+    function stop() {
+      if (stopped) return;
+      stopped = true;
+      observer.disconnect();
+      if (timeout) clearTimeout(timeout);
+      if (stopInitialLayoutPin === stop) stopInitialLayoutPin = null;
+    }
+    timeout = setTimeout(stop, 15000);
+    stopInitialLayoutPin = stop;
+  }
+
+  ["wheel", "touchstart", "pointerdown", "mousedown", "keydown"].forEach(function (eventName) {
+    window.addEventListener(eventName, function () {
+      if (stopInitialLayoutPin) stopInitialLayoutPin();
+      activeViewportJump = null;
+    }, { passive: eventName !== "keydown" });
+  });
+
+  function settleLifecycle(name, detail) {
+    if (name === "initial") {
+      if (lifecycle.initial) return;
+      lifecycle.initial = detail;
+      resolveInitialViewReady(detail);
+      window.dispatchEvent(new CustomEvent("noted:initial-view-ready", { detail: detail }));
+      return;
+    }
+    if (lifecycle.complete) return;
+    lifecycle.complete = detail;
+    resolveDocumentComplete(detail);
+    window.dispatchEvent(new CustomEvent("noted:document-complete", { detail: detail }));
+  }
+
+  function startDocumentCompletion() {
+    const loaded = document.readyState === "complete"
+      ? Promise.resolve()
+      : new Promise(function (resolve) { window.addEventListener("load", resolve, { once: true }); });
+    loaded.then(function () {
+      const rows = readinessRows();
+      const images = readinessImages(rows);
+      const imageStarted = performance.now();
+      return waitForReadinessImages(images, 30000).then(function (timedOut) {
+        const fontStarted = performance.now();
+        const fonts = document.fonts && document.fonts.ready
+          ? Promise.resolve(document.fonts.ready).then(function () {}, function () {})
+          : Promise.resolve();
+        return fonts.then(function () {
+          refreshNoteGeometry();
+          readinessFrame(function () {
+            settleLifecycle("complete", {
+              version: 1,
+              totalMs: performance.now() - lifecycleStartedAt,
+              imagesMs: fontStarted - imageStarted,
+              fontsMs: performance.now() - fontStarted,
+              imageCount: images.length,
+              timedOut: timedOut
+            });
+          });
+        });
+      });
+    }).catch(function (error) {
+      settleLifecycle("complete", {
+        version: 1,
+        totalMs: performance.now() - lifecycleStartedAt,
+        error: error && error.message ? error.message : String(error)
+      });
+    });
+  }
+
+  function startInitialViewReadiness() {
+    const rows = readinessRows();
+    const requested = Math.trunc(Number(state.initialCellNumber));
+    const target = requested >= 1 ? rows[requested - 1] : null;
+    if (target) {
+      scrollToInitialCell();
+      pinInitialTarget(target, rows.slice(0, requested - 1));
+    }
+    const visible = readinessVisibleRows(rows, target);
+    const images = readinessImages(visible);
+    images.forEach(function (image) {
+      image.loading = "eager";
+      if ("fetchPriority" in image) image.fetchPriority = "high";
+    });
+    const imageStarted = performance.now();
+    let imageTimedOut = false;
+    let fontTimedOut = false;
+    let imagesMs = 0;
+    let fontsMs = 0;
+    const imagesReady = waitForReadinessImages(images, 10000).then(function (timedOut) {
+      imageTimedOut = timedOut;
+      imagesMs = performance.now() - imageStarted;
+    });
+    const fontStarted = performance.now();
+    const fontsReady = waitForVisibleFonts(visible, 10000).then(function (timedOut) {
+      fontTimedOut = timedOut;
+      fontsMs = performance.now() - fontStarted;
+    });
+    Promise.all([imagesReady, fontsReady]).then(function () {
+      const stableStarted = performance.now();
+      return waitForStableVisibleLayout(visible, 10000).then(function (layoutTimedOut) {
+        refreshNoteGeometry();
+        readinessFrame(function () {
+          settleLifecycle("initial", {
+            version: 1,
+            requestedCellNumber: requested >= 1 ? requested : null,
+            visibleCellNumbers: visible.map(function (row) { return rows.indexOf(row) + 1; }),
+            totalMs: performance.now() - lifecycleStartedAt,
+            imagesMs: imagesMs,
+            fontsMs: fontsMs,
+            stableLayoutMs: performance.now() - stableStarted,
+            visibleImageCount: images.length,
+            totalImageCount: readinessImages(rows).length,
+            timedOut: imageTimedOut || fontTimedOut || layoutTimedOut
+          });
+        });
+      });
+    }).catch(function (error) {
+      settleLifecycle("initial", {
+        version: 1,
+        requestedCellNumber: requested >= 1 ? requested : null,
+        totalMs: performance.now() - lifecycleStartedAt,
+        error: error && error.message ? error.message : String(error)
+      });
+    });
+  }
+
   function resolveLegacyCellOnAnchor(a) {
     if (!a || a.target === "note") return a;
+    if (a.target === "cell_range") {
+      if (a.start_cell_id != null) a.start_cell_id = String(a.start_cell_id);
+      if (a.end_cell_id != null) a.end_cell_id = String(a.end_cell_id);
+      return a;
+    }
     if (a.cell_id != null && String(a.cell_id) !== "") {
       a.cell_id = String(a.cell_id);
       delete a.cell;
@@ -185,6 +573,9 @@ async function makeHtmlSelfContained(html) {
         else if (item.position === "above" || item.position === "below") a.side = item.position;
         if (Array.isArray(a.line_range)) a.after_line = a.side === "above" ? a.line_range[0] - 1 : a.line_range[1] - 1;
         else a.after_line = item.after_line != null ? item.after_line : 0;
+      } else if (target === "cell_range") {
+        a.start_cell_id = item.start_cell_id != null ? String(item.start_cell_id) : "";
+        a.end_cell_id = item.end_cell_id != null ? String(item.end_cell_id) : "";
       } else if (target === "between_cells") {
         a.cell_id = pickCellId(item);
         if (a.cell_id == null && item.cell != null && typeof item.cell === "number") a.legacy_cell = item.cell;
@@ -221,6 +612,9 @@ async function makeHtmlSelfContained(html) {
           else if (a.position === "above" || a.position === "below") o.side = a.position;
           if (Array.isArray(o.line_range)) o.after_line = o.side === "above" ? o.line_range[0] - 1 : o.line_range[1] - 1;
           else o.after_line = a.after_line != null ? a.after_line : 0;
+        } else if (o.target === "cell_range") {
+          o.start_cell_id = a.start_cell_id != null ? String(a.start_cell_id) : "";
+          o.end_cell_id = a.end_cell_id != null ? String(a.end_cell_id) : "";
         } else if (o.target === "between_cells") {
           o.cell_id = pickCellId(a);
           if (o.cell_id == null && a.cell != null && typeof a.cell === "number") o.legacy_cell = a.cell;
@@ -246,6 +640,7 @@ async function makeHtmlSelfContained(html) {
     return {
       note_id: noteId != null ? noteId : item.note_id,
       color: item.color,
+      color_mode: item.color_mode === "manual" ? "manual" : (item.color_mode === "auto" ? "auto" : null),
       opacity: opacity,
       header: header,
       comment: item.comment || "",
@@ -253,7 +648,7 @@ async function makeHtmlSelfContained(html) {
       substring: primary.substring || "",
       occurrence: primary.occurrence || 0,
       target: primary.target || "cell",
-      cell_id: primary.cell_id != null ? primary.cell_id : null,
+      cell_id: primary.cell_id != null ? primary.cell_id : (primary.target === "cell_range" ? primary.start_cell_id : null),
       output_index: primary.output_index,
       parent_note_id: primary.parent_note_id,
       after_line: primary.after_line,
@@ -303,6 +698,9 @@ async function makeHtmlSelfContained(html) {
     if (a.target === "between_cells") {
       const side = a.side === "above" ? "above this cell" : "below this cell";
       return "between cells " + side + " (cell_id " + (a.cell_id || "?") + ")";
+    }
+    if (a.target === "cell_range") {
+      return "cell range " + (a.start_cell_id || "?") + " → " + (a.end_cell_id || "?");
     }
     return "cell_id " + (a.cell_id || "?");
   }
@@ -427,14 +825,20 @@ async function makeHtmlSelfContained(html) {
   }
 
   function anchorTextForRange(a) {
+    if (a.target === "cell_range") return "";
     if (a.target === "note") { const p = notes().find(function (n) { return n.note_id === a.parent_note_id; }); return p ? String(p.comment || "") : ""; }
     if (a.target === "output") return outputText(a.cell_id, a.output_index || 0);
-    return cellSource(a.cell_id);
+    return studentSourceForCell(a.cell_id);
   }
 
   function anchorToExportObj(a) {
     resolveLegacyCellOnAnchor(a);
     const x = { target: a.target || "cell" };
+    if (x.target === "cell_range") {
+      x.start_cell_id = String(a.start_cell_id || "");
+      x.end_cell_id = String(a.end_cell_id || "");
+      return scrubLegacyCellKeys(x);
+    }
     if (a.cell_id != null && String(a.cell_id) !== "") x.cell_id = String(a.cell_id);
     if (x.target === "between_cells") {
       x.side = a.side === "above" ? "above" : "below";
@@ -467,6 +871,7 @@ async function makeHtmlSelfContained(html) {
       opacity: noteOpacity(norm),
       anchors: (norm.anchors || []).map(anchorToExportObj)
     };
+    if (norm.color_mode === "auto" || norm.color_mode === "manual") o.color_mode = norm.color_mode;
     if (norm.header && String(norm.header).trim()) o.header = String(norm.header);
     if (norm.comment) o.comment = norm.comment;
     return scrubLegacyCellKeys(o);
@@ -590,6 +995,7 @@ async function makeHtmlSelfContained(html) {
       const id = n.note_id != null ? n.note_id : i;
       return Object.assign({}, normalizeNote(n, id), { note_id: id });
     });
+    const diffMode = document.body.getAttribute("data-diff-mode") || state.diffInitialMode || "filtered";
     return {
       notebook: nb,
       exportNotebook: exportNotebook,
@@ -599,8 +1005,21 @@ async function makeHtmlSelfContained(html) {
       allowNotes: !notesLocked,
       sourceName: state.sourceName,
       diffHasFilteredVariant: state.diffHasFilteredVariant,
-      diffInitialMode: document.body.getAttribute("data-diff-mode") || state.diffInitialMode || "filtered",
+      diffInitialMode: diffMode,
+      // A downloaded snapshot must open in the mode visible at export time,
+      // even when this browser has an older mode stored for the same notebook.
+      diffExportMode: diffMode,
+      diffIgnoreDeletionPatterns: Array.isArray(state.diffIgnoreDeletionPatterns)
+        ? state.diffIgnoreDeletionPatterns.slice()
+        : [],
+      diffIgnoreAdditionPatterns: Array.isArray(state.diffIgnoreAdditionPatterns)
+        ? state.diffIgnoreAdditionPatterns.slice()
+        : [],
       hideTallOutputs: state.hideTallOutputs !== false,
+      notesHorizontalGap: normalizeNotesHorizontalGap(state.notesHorizontalGap),
+      noteConnectorThickness: normalizeNoteConnectorThickness(state.noteConnectorThickness),
+      noteFocusHighlighting: state.noteFocusHighlighting === true,
+      autoColorNotes: state.autoColorNotes === true,
       cellMarkdownHtml: state.cellMarkdownHtml || {},
       cellProjections: state.cellProjections || {}
     };
@@ -649,11 +1068,14 @@ async function makeHtmlSelfContained(html) {
       const sel = document.getElementById("sel-bar");
       const hadModal = backdrop && backdrop.classList.contains("open");
       const hadSel = sel && sel.classList.contains("open");
+      const hadSelectedNoteId = selectedNoteId;
       if (backdrop) backdrop.classList.remove("open");
       if (sel) sel.classList.remove("open");
+      selectNote(null);
       let html = "<!DOCTYPE html>\n" + document.documentElement.outerHTML;
       if (hadModal && backdrop) backdrop.classList.add("open");
       if (hadSel && sel) sel.classList.add("open");
+      if (hadSelectedNoteId != null) selectNote(hadSelectedNoteId);
       html = replaceEmbeddedBootstrap(html, bootstrapJson);
       html = await makeHtmlSelfContained(html);
       const name = (state.sourceName || "notebook").replace(/\.ipynb$/i, "") + ".html";
@@ -678,12 +1100,16 @@ async function makeHtmlSelfContained(html) {
       if (!item.color || !String(item.color).trim()) {
         throw new Error("notes[" + i + "] requires color");
       }
+      if (item.color_mode != null && item.color_mode !== "auto" && item.color_mode !== "manual") {
+        throw new Error("notes[" + i + "].color_mode must be auto or manual");
+      }
       const hasAnchors = Array.isArray(item.anchors) && item.anchors.length;
       const isBetween =
         item.target === "between_lines" ||
         item.target === "between_cells" ||
+        item.target === "cell_range" ||
         (hasAnchors && item.anchors.some(function (a) {
-          return a && (a.target === "between_lines" || a.target === "between_cells");
+          return a && (a.target === "between_lines" || a.target === "between_cells" || a.target === "cell_range");
         }));
       if (!hasAnchors && !isBetween && !(item.substring && String(item.substring))) {
         throw new Error("notes[" + i + "] requires substring or anchors");
@@ -720,6 +1146,7 @@ async function makeHtmlSelfContained(html) {
     if (!confirm(msg)) return false;
     resolveNotesCellIds(parsed);
     state.notes = parsed;
+    recolorAutoNotes();
     applyClientHighlights();
     return true;
   }
@@ -1113,13 +1540,17 @@ async function makeHtmlSelfContained(html) {
   }
 
   function applyMarksToRenderedRoot(root, source, matched) {
-    // KaTeX replaces its target's children. Render first so it cannot erase
-    // the note highlights and connector anchors installed below.
-    if (matched.length) typesetMath(root);
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
       acceptNode: function (n) {
         let p = n.parentElement;
         while (p && p !== root) {
+          if (p.classList && (
+            p.classList.contains("markdown-diff-old") ||
+            p.classList.contains("diff-inline-del") ||
+            p.classList.contains("markdown-diff-list-item-old")
+          )) {
+            return NodeFilter.FILTER_REJECT;
+          }
           if (p.classList && (p.classList.contains("tex-math") || p.classList.contains("katex"))) {
             return NodeFilter.FILTER_REJECT;
           }
@@ -1150,7 +1581,9 @@ async function makeHtmlSelfContained(html) {
     // Highlight .tex-math only when that instance's SOURCE range overlaps the note.
     // Walk DOM formulas in order; bind each to the next non-overlapping source match
     // of its data-tex (same sequencing as findNth) â never paint every identical formula.
-    const texEls = Array.prototype.slice.call(root.querySelectorAll(".tex-math[data-tex]"));
+    const texEls = Array.prototype.slice.call(root.querySelectorAll(".tex-math[data-tex]")).filter(function (el) {
+      return !el.closest(".markdown-diff-old,.diff-inline-del,.markdown-diff-list-item-old");
+    });
     const texBindings = [];
     let texSearchFrom = 0;
     texEls.forEach(function (el) {
@@ -1172,15 +1605,14 @@ async function makeHtmlSelfContained(html) {
         if (!(b.start < note.end && b.end > note.start)) return;
         if (b.el.querySelector("mark.note-hl")) return;
         const mark = document.createElement("mark");
-        mark.className = "note-hl";
+        mark.className = b.el.querySelector(".katex-display")
+          ? "note-hl note-hl-math-display"
+          : "note-hl";
         mark.setAttribute("data-note", String(note.note_id));
         mark.setAttribute("data-anchor", String(note.anchor_index != null ? note.anchor_index : 0));
         mark.style.backgroundColor = highlightBg(note);
-        // Keep the display-math wrapper outside the inline highlight so the
-        // formula retains its layout and the connector measures its contents.
-        const content = b.el.querySelector(".katex") || b.el;
-        while (content.firstChild) mark.appendChild(content.firstChild);
-        content.appendChild(mark);
+        while (b.el.firstChild) mark.appendChild(b.el.firstChild);
+        b.el.appendChild(mark);
       });
     });
 
@@ -1281,9 +1713,10 @@ async function makeHtmlSelfContained(html) {
     el.innerHTML = renderStyledPlain(text, styles, matched);
   }
 
-  function typesetMath(root) {
+  function typesetMath(scope) {
     if (typeof katex === "undefined" || !katex || typeof katex.render !== "function") return;
-    (root || document).querySelectorAll(".md-rendered .tex-math, .note-card-body .tex-math").forEach(function (el) {
+    const container = scope || document;
+    container.querySelectorAll(".md-rendered .tex-math, .note-card-body .tex-math, .tex-math").forEach(function (el) {
       if (el.querySelector(".katex")) return;
       const raw = el.getAttribute("data-tex") || "";
       if (!raw) return;
@@ -1404,14 +1837,264 @@ async function makeHtmlSelfContained(html) {
     }
     const anchors = cur.anchors || [primaryAnchor(cur)];
     for (let i = 0; i < anchors.length; i++) {
+      if (anchors[i].target === "cell_range") {
+        const start = cellIndexById(anchors[i].start_cell_id);
+        const end = cellIndexById(anchors[i].end_cell_id);
+        if (start >= 0 && end >= 0) return start <= end ? anchors[i].start_cell_id : anchors[i].end_cell_id;
+      }
       if (anchors[i].cell_id != null && anchors[i].cell_id !== "") return anchors[i].cell_id;
     }
     return n.cell_id != null ? n.cell_id : null;
   }
 
-  function noteSourceStart(n, byId) {
-    const a = primaryAnchor(normalizeNote(n, n.note_id));
+  const AUTO_COLOR_PALETTE = [
+    "#0072B2", "#D55E00", "#009E73", "#CC79A7",
+    "#E69F00", "#56B4E9", "#B79F00", "#7A7A7A"
+  ];
+
+  // Full-severity Machado matrices. They operate on linear RGB; taking the
+  // minimum OKLab distance across these views keeps the ranking conservative.
+  const AUTO_COLOR_CVD_MATRICES = [
+    null,
+    [[0.152286, 1.052583, -0.204868], [0.114503, 0.786281, 0.099216], [-0.003882, -0.048116, 1.051998]],
+    [[0.367322, 0.860646, -0.227968], [0.280085, 0.672501, 0.047413], [-0.011820, 0.042940, 0.968881]],
+    [[1.255528, -0.076749, -0.178779], [-0.078411, 0.930809, 0.147602], [0.004733, 0.691367, 0.303900]]
+  ];
+
+  function autoColorLinearRgb(color) {
+    let hex = safeHexColor(color).slice(1);
+    if (hex.length === 3) hex = hex.split("").map(function (c) { return c + c; }).join("");
+    hex = hex.slice(0, 6);
+    return [0, 2, 4].map(function (offset) {
+      const channel = parseInt(hex.slice(offset, offset + 2), 16) / 255;
+      return channel <= 0.04045 ? channel / 12.92 : Math.pow((channel + 0.055) / 1.055, 2.4);
+    });
+  }
+
+  function autoColorSimulate(rgb, matrix) {
+    if (!matrix) return rgb;
+    return matrix.map(function (row) {
+      return Math.max(0, Math.min(1, row[0] * rgb[0] + row[1] * rgb[1] + row[2] * rgb[2]));
+    });
+  }
+
+  function autoColorOklab(rgb) {
+    const l = Math.cbrt(0.4122214708 * rgb[0] + 0.5363325363 * rgb[1] + 0.0514459929 * rgb[2]);
+    const m = Math.cbrt(0.2119034982 * rgb[0] + 0.6806995451 * rgb[1] + 0.1073969566 * rgb[2]);
+    const s = Math.cbrt(0.0883024619 * rgb[0] + 0.2817188376 * rgb[1] + 0.6299787005 * rgb[2]);
+    return [
+      0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+      1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+      0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+    ];
+  }
+
+  function autoColorDistance(a, b) {
+    const rgbA = autoColorLinearRgb(a);
+    const rgbB = autoColorLinearRgb(b);
+    let minimum = Infinity;
+    AUTO_COLOR_CVD_MATRICES.forEach(function (matrix) {
+      const labA = autoColorOklab(autoColorSimulate(rgbA, matrix));
+      const labB = autoColorOklab(autoColorSimulate(rgbB, matrix));
+      const distance = Math.hypot(labA[0] - labB[0], labA[1] - labB[1], labA[2] - labB[2]);
+      minimum = Math.min(minimum, distance);
+    });
+    return minimum;
+  }
+
+  function autoColorSetIntersects(a, b) {
+    for (const value of a) if (b.has(value)) return true;
+    return false;
+  }
+
+  function autoColorAnchorSpan(anchor) {
+    const target = anchor.target || "cell";
+    if (target !== "cell" && target !== "output" && target !== "note") return null;
+    const text = anchorTextForRange(anchor);
+    let start = Array.isArray(anchor.range) ? Number(anchor.range[0]) : -1;
+    let end = Array.isArray(anchor.range) ? Number(anchor.range[1]) : -1;
+    if (!(start >= 0 && end > start) && anchor.substring) {
+      start = findNth(text, anchor.substring, anchor.occurrence || 0);
+      end = start < 0 ? -1 : start + anchor.substring.length;
+    }
+    if (!(start >= 0 && end > start)) return null;
+    const context = target === "note"
+      ? "note:" + String(anchor.parent_note_id)
+      : target + ":" + String(anchor.cell_id) + (target === "output" ? ":" + String(anchor.output_index || 0) : "");
+    return { context: context, start: start, end: end };
+  }
+
+  function autoColorDescriptor(note, byId) {
+    const norm = normalizeNote(note, note.note_id);
+    const rootCell = rootCellForNote(norm, byId);
+    const depth = noteDepth(norm, byId);
+    const layers = new Set();
+    const strong = new Set();
+    const spans = [];
+    const ranges = [];
+    if (rootCell != null && rootCell !== "") layers.add("rail:" + String(rootCell) + ":" + depth);
+
+    (norm.anchors || []).forEach(function (anchor) {
+      const target = anchor.target || "cell";
+      if (target === "cell_range") {
+        const start = cellIndexById(anchor.start_cell_id);
+        const end = cellIndexById(anchor.end_cell_id);
+        if (start < 0 || end < 0) return;
+        const low = Math.min(start, end);
+        const high = Math.max(start, end);
+        ranges.push({ start: low, end: high });
+        for (let index = low; index <= high; index++) layers.add("content:" + index + ":0");
+        for (let gap = low + 1; gap <= high; gap++) strong.add("cell-gap:" + gap);
+        return;
+      }
+      if (target === "note") {
+        const parent = byId[anchor.parent_note_id];
+        const parentRoot = parent ? rootCellForNote(parent, byId) : rootCell;
+        const parentDepth = parent ? noteDepth(parent, byId) : Math.max(0, depth - 1);
+        const rootIndex = cellIndexById(parentRoot);
+        if (rootIndex >= 0) layers.add("content:" + rootIndex + ":0");
+        layers.add("nested:" + String(parentRoot) + ":" + parentDepth + ":" + (parentDepth + 1));
+        strong.add("parent:" + String(anchor.parent_note_id));
+      } else {
+        const cellIndex = cellIndexById(anchor.cell_id);
+        if (cellIndex >= 0) layers.add("content:" + cellIndex + ":0");
+        if (target === "between_cells" && cellIndex >= 0) {
+          const gap = cellIndex + (anchor.side === "below" ? 1 : 0);
+          strong.add("cell-gap:" + gap);
+        } else if (target === "between_lines" && cellIndex >= 0) {
+          strong.add("line-gap:" + cellIndex + ":" + String(anchor.after_line != null ? anchor.after_line : 0));
+        }
+      }
+      const span = autoColorAnchorSpan(anchor);
+      if (span) spans.push(span);
+    });
+
+    return { note: note, norm: norm, rootCell: rootCell, depth: depth, layers: layers, strong: strong, spans: spans, ranges: ranges };
+  }
+
+  function autoColorConflictWeight(a, b) {
+    let weight = autoColorSetIntersects(a.layers, b.layers) ? 2 : 0;
+    if (autoColorSetIntersects(a.strong, b.strong)) return 3;
+    for (let i = 0; i < a.ranges.length; i++) {
+      for (let j = 0; j < b.ranges.length; j++) {
+        if (a.ranges[i].start <= b.ranges[j].end && b.ranges[j].start <= a.ranges[i].end) return 3;
+      }
+    }
+    for (let i = 0; i < a.spans.length; i++) {
+      for (let j = 0; j < b.spans.length; j++) {
+        if (a.spans[i].context === b.spans[j].context && a.spans[i].start < b.spans[j].end && b.spans[j].start < a.spans[i].end) return 3;
+      }
+    }
+    return weight;
+  }
+
+  function recolorAutoNotes() {
+    if (!state.autoColorNotes) return false;
+    const list = notes();
+    if (!list.length) return false;
+    const byId = Object.create(null);
+    list.forEach(function (note) { byId[note.note_id] = note; });
+    const descriptors = list.map(function (note) { return autoColorDescriptor(note, byId); });
+    const edges = descriptors.map(function () { return []; });
+    for (let i = 0; i < descriptors.length; i++) {
+      for (let j = i + 1; j < descriptors.length; j++) {
+        const weight = autoColorConflictWeight(descriptors[i], descriptors[j]);
+        if (!weight) continue;
+        edges[i].push({ index: j, weight: weight });
+        edges[j].push({ index: i, weight: weight });
+      }
+    }
+
+    const documentOrder = list.map(function (_, index) { return index; }).sort(function (a, b) {
+      return cmpDocOrder(list[a], list[b], byId);
+    });
+    const orderRank = Object.create(null);
+    documentOrder.forEach(function (index, rank) { orderRank[index] = rank; });
+    const assigned = Object.create(null);
+    const unassigned = new Set();
+    descriptors.forEach(function (descriptor, index) {
+      if (descriptor.norm.color_mode === "manual") assigned[index] = safeHexColor(descriptor.norm.color);
+      else unassigned.add(index);
+    });
+
+    function nextVertex() {
+      let best = null;
+      unassigned.forEach(function (index) {
+        const neighborColors = new Set();
+        let weightedDegree = 0;
+        edges[index].forEach(function (edge) {
+          weightedDegree += edge.weight;
+          if (assigned[edge.index]) neighborColors.add(assigned[edge.index].toLowerCase());
+        });
+        const score = { index: index, saturation: neighborColors.size, degree: weightedDegree, order: orderRank[index] };
+        if (!best || score.saturation > best.saturation ||
+            (score.saturation === best.saturation && score.degree > best.degree) ||
+            (score.saturation === best.saturation && score.degree === best.degree && score.order < best.order) ||
+            (score.saturation === best.saturation && score.degree === best.degree && score.order === best.order && String(list[index].note_id) < String(list[best.index].note_id))) {
+          best = score;
+        }
+      });
+      return best && best.index;
+    }
+
+    function paletteUsage(color) {
+      const want = color.toLowerCase();
+      return Object.keys(assigned).reduce(function (count, index) {
+        return count + (assigned[index].toLowerCase() === want ? 1 : 0);
+      }, 0);
+    }
+
+    function candidateScore(index, color, paletteIndex) {
+      let collision = 0;
+      let minimum = Infinity;
+      let total = 0;
+      let count = 0;
+      edges[index].forEach(function (edge) {
+        const neighbor = assigned[edge.index];
+        if (!neighbor) return;
+        const distance = autoColorDistance(color, neighbor);
+        if (safeHexColor(color).toLowerCase() === safeHexColor(neighbor).toLowerCase()) collision += edge.weight;
+        minimum = Math.min(minimum, distance);
+        total += edge.weight * distance;
+        count++;
+      });
+      return { color: color, collision: collision, minimum: count ? minimum : Infinity, total: total, usage: paletteUsage(color), paletteIndex: paletteIndex };
+    }
+
+    function betterCandidate(a, b) {
+      if (!b) return true;
+      const epsilon = 1e-12;
+      if (a.collision !== b.collision) return a.collision < b.collision;
+      if (Math.abs(a.minimum - b.minimum) > epsilon) return a.minimum > b.minimum;
+      if (Math.abs(a.total - b.total) > epsilon) return a.total > b.total;
+      if (a.usage !== b.usage) return a.usage < b.usage;
+      return a.paletteIndex < b.paletteIndex;
+    }
+
+    while (unassigned.size) {
+      const index = nextVertex();
+      let best = null;
+      AUTO_COLOR_PALETTE.forEach(function (color, paletteIndex) {
+        const candidate = candidateScore(index, color, paletteIndex);
+        if (betterCandidate(candidate, best)) best = candidate;
+      });
+      assigned[index] = best.color;
+      unassigned.delete(index);
+    }
+
+    let changed = false;
+    descriptors.forEach(function (descriptor, index) {
+      if (descriptor.norm.color_mode === "manual") return;
+      if (safeHexColor(descriptor.note.color).toLowerCase() !== assigned[index].toLowerCase()) changed = true;
+      descriptor.note.color = assigned[index];
+      descriptor.note.color_mode = "auto";
+    });
+    return changed;
+  }
+
+  function anchorSourceStart(a, byId) {
     const t = a.target || "cell";
+    if (t === "cell_range") return 0;
     if (t === "between_cells") return 0;
     if (t === "between_lines") {
       const src = cellSource(a.cell_id);
@@ -1443,40 +2126,72 @@ async function makeHtmlSelfContained(html) {
     return idx < 0 ? Number.MAX_SAFE_INTEGER : idx;
   }
 
-  function noteDocOrderKey(n, byId) {
-    const norm = normalizeNote(n, n.note_id);
-    const a = primaryAnchor(norm);
+  function anchorDocOrderKey(norm, a, byId, seen) {
     const t = a.target || "cell";
+    if (t === "cell_range") {
+      const start = cellIndexById(a.start_cell_id);
+      const end = cellIndexById(a.end_cell_id);
+      if (start < 0 || end < 0) return [999999, 9, 999999, 0];
+      return [(start + end) / 2, 0, 0, 0];
+    }
     const cellOrd = a.cell_id != null ? cellIndexById(a.cell_id) : 999999;
     const ord = cellOrd >= 0 ? cellOrd : 999999;
     if (t === "cell") {
       // A substring shares the between-lines axis. Line -1 put every
       // cell anchor above every gap marker in that cell.
-      const start = noteSourceStart(norm, byId);
+      const start = anchorSourceStart(a, byId);
       const line = start === Number.MAX_SAFE_INTEGER
         ? Number.MAX_SAFE_INTEGER
         : selectionLineIndex(cellSource(a.cell_id), start);
-      return [ord, 0, line, start, norm.note_id];
+      return [ord, 0, line, start];
     }
     if (t === "output") {
       const oi = a.output_index != null ? a.output_index : 999999;
-      return [ord, 1, oi, noteSourceStart(norm, byId), norm.note_id];
+      return [ord, 1, oi, anchorSourceStart(a, byId)];
     }
     if (t === "between_lines") {
-      return [ord, 0, a.after_line != null ? a.after_line : 0, noteSourceStart(norm, byId), norm.note_id];
+      return [ord, 0, a.after_line != null ? a.after_line : 0, anchorSourceStart(a, byId)];
     }
     if (t === "between_cells") {
       const linePos = Number(a.line);
       const vertical = Number.isFinite(linePos) ? linePos : 0;
       const signed = a.side === "below" ? vertical : -vertical;
-      return [ord, a.side === "above" ? -1 : 2, signed, 0, norm.note_id];
+      return [ord, a.side === "above" ? -1 : 2, signed, 0];
     }
     const parent = byId[a.parent_note_id];
     if (!parent) {
-      return [999999, 9, 999999, noteSourceStart(norm, byId), norm.note_id];
+      return [999999, 9, 999999, anchorSourceStart(a, byId)];
     }
-    const parentKey = noteDocOrderKey(parent, byId);
-    return [parentKey[0], parentKey[1], parentKey[2], noteSourceStart(norm, byId), norm.note_id];
+    const parentKey = noteDocOrderKey(parent, byId, seen);
+    return [parentKey[0], parentKey[1], parentKey[2], anchorSourceStart(a, byId)];
+  }
+
+  function noteDocOrderKey(n, byId, seen) {
+    const norm = normalizeNote(n, n.note_id);
+    const noteKey = String(norm.note_id);
+    if (seen && seen[noteKey]) {
+      return [999999, 9, 999999, 999999, norm.note_id];
+    }
+    const path = Object.assign({}, seen || {});
+    path[noteKey] = true;
+    const anchors = norm.anchors && norm.anchors.length
+      ? norm.anchors
+      : [primaryAnchor(norm)];
+    const anchorKeys = anchors.map(function (a) {
+      return anchorDocOrderKey(norm, a, byId, path);
+    });
+    // Use the centroid of every logical anchor position. Anchor attachment
+    // order must not affect where a note sits in the document sequence.
+    const midpoint = [0, 0, 0, 0];
+    anchorKeys.forEach(function (key) {
+      for (let i = 0; i < midpoint.length; i++) {
+        const value = Number(key[i]);
+        midpoint[i] += Number.isFinite(value) ? value : 999999;
+      }
+    });
+    for (let i = 0; i < midpoint.length; i++) midpoint[i] /= anchorKeys.length;
+    midpoint.push(norm.note_id);
+    return midpoint;
   }
 
   function cmpDocOrder(a, b, byId) {
@@ -1546,7 +2261,10 @@ async function makeHtmlSelfContained(html) {
         rail.insertAdjacentHTML("beforeend", cardHtml(n, bodyInner, d));
         if (matchedKids.length) {
           const bodyEl = rail.querySelector('#note-comment-' + n.note_id + ' .note-card-body');
-          if (bodyEl) applyMarksToRenderedRoot(bodyEl, n.comment || "", matchedKids);
+          if (bodyEl) {
+            typesetMath(bodyEl);
+            applyMarksToRenderedRoot(bodyEl, n.comment || "", matchedKids);
+          }
         }
       });
     });
@@ -1745,6 +2463,103 @@ async function makeHtmlSelfContained(html) {
     });
   }
 
+  const CELL_RANGE_ROUTE_LANE_SPACING = 11;
+  const CELL_RANGE_ROUTE_TRANSITION_HEIGHT = 8;
+
+  function collectCellRangeRoutes() {
+    const pairs = Object.create(null);
+    const eventGroups = Object.create(null);
+    const stacks = Array.prototype.slice.call(document.querySelectorAll(".cells-stack"));
+    const marks = Array.prototype.slice.call(
+      document.querySelectorAll(".cell-range-boundary[data-note][data-anchor][data-range-boundary]")
+    );
+    function eventKeyForMark(mark) {
+      const row = mark.closest && mark.closest(".cell-row");
+      const stack = row && row.closest && row.closest(".cells-stack");
+      if (!row || !stack) return "mark:" + marks.indexOf(mark);
+      const rows = Array.prototype.slice.call(stack.querySelectorAll(":scope > .cell-row"));
+      const rowIndex = rows.indexOf(row);
+      const gapIndex = rowIndex + (mark.getAttribute("data-side") === "below" ? 1 : 0);
+      return stacks.indexOf(stack) + ":" + gapIndex;
+    }
+    marks.forEach(function (mark) {
+      const noteId = mark.getAttribute("data-note") || "";
+      const anchorIndex = mark.getAttribute("data-anchor") || "0";
+      const key = noteId + ":" + anchorIndex;
+      const boundary = mark.getAttribute("data-range-boundary");
+      const eventKey = eventKeyForMark(mark);
+      const rect = mark.getBoundingClientRect();
+      const centerY = rect.top + Math.max(rect.height, 1) / 2;
+      if (!eventGroups[eventKey]) eventGroups[eventKey] = { total: 0, count: 0 };
+      eventGroups[eventKey].total += centerY;
+      eventGroups[eventKey].count += 1;
+      if (!pairs[key]) pairs[key] = { key: key, noteId: noteId, anchorIndex: anchorIndex };
+      if (boundary === "start" || boundary === "end") {
+        pairs[key][boundary] = mark;
+        pairs[key][boundary + "EventKey"] = eventKey;
+      }
+    });
+    return Object.keys(pairs).map(function (key) {
+      const pair = pairs[key];
+      if (!pair.start || !pair.end) return null;
+      const startGroup = eventGroups[pair.startEventKey];
+      const endGroup = eventGroups[pair.endEventKey];
+      const startY = startGroup.total / startGroup.count;
+      const endY = endGroup.total / endGroup.count;
+      return {
+        key: key,
+        noteId: pair.noteId,
+        anchorIndex: pair.anchorIndex,
+        topY: Math.min(startY, endY),
+        bottomY: Math.max(startY, endY)
+      };
+    }).filter(Boolean).sort(function (a, b) {
+      if (a.topY !== b.topY) return a.topY - b.topY;
+      if (a.noteId !== b.noteId) return a.noteId < b.noteId ? -1 : 1;
+      return Number(a.anchorIndex) - Number(b.anchorIndex);
+    });
+  }
+
+  function cellRangeRouteLaneAt(routes, route, y) {
+    const active = routes.filter(function (candidate) {
+      return candidate.topY < y && y < candidate.bottomY;
+    });
+    const index = active.indexOf(route);
+    return index < 0 ? 0 : active.length - 1 - index;
+  }
+
+  function cellRangeRoutedStem(routes, route, fromY, toY, svgTop, baseX) {
+    if (!route || toY <= fromY) return "";
+    const fromGlobal = svgTop + fromY;
+    const toGlobal = svgTop + toY;
+    const events = [];
+    routes.forEach(function (candidate) {
+      [candidate.topY, candidate.bottomY].forEach(function (eventY) {
+        if (eventY > fromGlobal && eventY < toGlobal && events.indexOf(eventY) < 0) events.push(eventY);
+      });
+    });
+    events.sort(function (a, b) { return a - b; });
+    let d = "";
+    events.forEach(function (eventGlobal, eventIndex) {
+      const eventY = eventGlobal - svgTop;
+      const beforeX = baseX + cellRangeRouteLaneAt(routes, route, eventGlobal - 0.01) * CELL_RANGE_ROUTE_LANE_SPACING;
+      const afterX = baseX + cellRangeRouteLaneAt(routes, route, eventGlobal + 0.01) * CELL_RANGE_ROUTE_LANE_SPACING;
+      if (beforeX === afterX) return;
+      const previousGlobal = eventIndex > 0 ? events[eventIndex - 1] : fromGlobal;
+      const nextGlobal = eventIndex + 1 < events.length ? events[eventIndex + 1] : toGlobal;
+      const half = Math.min(
+        CELL_RANGE_ROUTE_TRANSITION_HEIGHT,
+        (eventGlobal - previousGlobal) / 2,
+        (nextGlobal - eventGlobal) / 2
+      );
+      if (half <= 0) return;
+      d += " L " + beforeX + " " + (eventY - half) +
+        " C " + beforeX + " " + eventY + ", " + afterX + " " + eventY + ", " + afterX + " " + (eventY + half);
+    });
+    const endX = baseX + cellRangeRouteLaneAt(routes, route, toGlobal - 0.01) * CELL_RANGE_ROUTE_LANE_SPACING;
+    return d + " L " + endX + " " + toY;
+  }
+
 
   function layoutNoteCards() {
     const rows = Array.prototype.slice.call(document.querySelectorAll(".cell-row"));
@@ -1756,6 +2571,7 @@ async function makeHtmlSelfContained(html) {
         const svg = row.querySelector("svg.cell-connectors");
         if (svg) while (svg.firstChild) svg.removeChild(svg.firstChild);
       });
+      applySelectedNoteVisuals();
       if (typeof updateNoteNav === "function") updateNoteNav();
       return;
     }
@@ -1780,12 +2596,6 @@ async function makeHtmlSelfContained(html) {
 
     Object.keys(byDepth).forEach(function (depth) {
       const group = byDepth[depth];
-      group.sort(function (a, b) {
-        const na = byIdLayout[parseInt(a.card.getAttribute("data-note"), 10)];
-        const nb = byIdLayout[parseInt(b.card.getAttribute("data-note"), 10)];
-        if (!na || !nb) return 0;
-        return cmpDocOrder(na, nb, byIdLayout);
-      });
       const items = group.map(function (entry) {
         const id = entry.card.getAttribute("data-note");
         const marks = collectAllAnchorMarks(id);
@@ -1814,6 +2624,15 @@ async function makeHtmlSelfContained(html) {
         }
         return { entry: entry, targetTop: targetTop, height: Math.max(entry.card.offsetHeight, 40) };
       });
+      // Rendered geometry is authoritative on wide layouts: order cards by
+      // the same all-anchor centroid that determines their preferred top.
+      items.sort(function (a, b) {
+        if (a.targetTop !== b.targetTop) return a.targetTop - b.targetTop;
+        const na = byIdLayout[parseInt(a.entry.card.getAttribute("data-note"), 10)];
+        const nb = byIdLayout[parseInt(b.entry.card.getAttribute("data-note"), 10)];
+        if (!na || !nb) return 0;
+        return cmpDocOrder(na, nb, byIdLayout);
+      });
       const tops = packTopsMinL1(
         items.map(function (it) { return it.targetTop; }),
         items.map(function (it) { return it.height; }),
@@ -1824,6 +2643,10 @@ async function makeHtmlSelfContained(html) {
         it.entry.card.style.top = (tops[i] - rowTop) + "px";
       });
     });
+
+    const cellRangeRoutes = collectCellRangeRoutes();
+    const cellRangeRoutesByKey = Object.create(null);
+    cellRangeRoutes.forEach(function (route) { cellRangeRoutesByKey[route.key] = route; });
 
     rows.forEach(function (row) {
       const svg = row.querySelector("svg.cell-connectors");
@@ -1839,12 +2662,14 @@ async function makeHtmlSelfContained(html) {
       let maxX = Math.max(row.offsetWidth, 1);
       row.querySelectorAll(".note-card").forEach(function (card) {
         const id = card.getAttribute("data-note");
+        const connectorOpacity = noteOpacity(byIdLayout[id]);
         let marks = collectAllAnchorMarks(id);
         if (!marks.length) {
           const fallback = document.querySelector('mark.note-hl[data-note="' + id + '"]');
           if (fallback) marks = [fallback];
         }
-        marks.forEach(function (anchor) {
+        const rangeBoundaryPairs = Object.create(null);
+        function queueConnector(anchor) {
           if (!anchor) return;
           const a = anchor.getBoundingClientRect();
           const c = card.getBoundingClientRect();
@@ -1860,7 +2685,10 @@ async function makeHtmlSelfContained(html) {
             if (run) {
               x1 = run.x - rowRect.left;
               y1 = run.y - rowRect.top;
-              xRun = run.xRun - rowRect.left;
+              // A rendered formula can report an internal text line wider than
+              // its fitted highlight. Never let that run pass the note card
+              // and force the connector to bend backward behind the card.
+              xRun = Math.min(run.xRun - rowRect.left, x2);
             }
           }
           minY = Math.min(minY, y1, y2);
@@ -1869,6 +2697,51 @@ async function makeHtmlSelfContained(html) {
           if (xRun != null) maxX = Math.max(maxX, xRun);
           segments.push({
             x1: x1, y1: y1, x2: x2, y2: y2, xRun: xRun, isBetween: isBetween, band: band,
+            noteId: String(id),
+            opacity: connectorOpacity,
+            color: getComputedStyle(card).getPropertyValue("--note-color").trim() || "#888"
+          });
+        }
+        marks.forEach(function (anchor) {
+          if (anchor && anchor.classList && anchor.classList.contains("cell-range-boundary")) {
+            const anchorIndex = anchor.getAttribute("data-anchor") || "0";
+            const boundary = anchor.getAttribute("data-range-boundary");
+            if (!rangeBoundaryPairs[anchorIndex]) rangeBoundaryPairs[anchorIndex] = {};
+            if (boundary === "start" || boundary === "end") {
+              rangeBoundaryPairs[anchorIndex][boundary] = anchor;
+              return;
+            }
+          }
+          queueConnector(anchor);
+        });
+        Object.keys(rangeBoundaryPairs).forEach(function (anchorIndex) {
+          const pair = rangeBoundaryPairs[anchorIndex];
+          if (!pair.start || !pair.end) {
+            queueConnector(pair.start || pair.end);
+            return;
+          }
+          const startRect = pair.start.getBoundingClientRect();
+          const endRect = pair.end.getBoundingClientRect();
+          const cardRect = card.getBoundingClientRect();
+          const topY = startRect.top + Math.max(startRect.height, 1) / 2 - rowRect.top;
+          const bottomY = endRect.top + Math.max(endRect.height, 1) / 2 - rowRect.top;
+          const x1 = Math.max(startRect.right, endRect.right) - rowRect.left;
+          const x2 = cardRect.left - rowRect.left;
+          const y2 = cardRect.top + Math.min(cardRect.height / 2, 14) - rowRect.top;
+          minY = Math.min(minY, topY, bottomY, y2);
+          maxY = Math.max(maxY, topY, bottomY, y2);
+          maxX = Math.max(maxX, x1, x2);
+          segments.push({
+            isRangeBrace: true,
+            x1: x1,
+            y1: Math.min(topY, bottomY),
+            yBottom: Math.max(topY, bottomY),
+            x2: x2,
+            y2: y2,
+            noteId: String(id),
+            anchorIndex: anchorIndex,
+            routeKey: String(id) + ":" + anchorIndex,
+            opacity: connectorOpacity,
             color: getComputedStyle(card).getPropertyValue("--note-color").trim() || "#888"
           });
         });
@@ -1887,9 +2760,36 @@ async function makeHtmlSelfContained(html) {
       segments.forEach(function (seg) {
         const y1 = seg.y1 - top;
         const y2 = seg.y2 - top;
-        const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
         let d;
-        if (seg.xRun != null && seg.xRun > seg.x1 + 1) {
+        if (seg.isRangeBrace) {
+          const yBottom = seg.yBottom - top;
+          const yMid = (y1 + yBottom) / 2;
+          const span = Math.max(1, yBottom - y1);
+          const available = Math.max(1, seg.x2 - seg.x1);
+          const depth = Math.max(4, Math.min(14, available * 0.48));
+          const xCurve = seg.x1 + depth * 0.58;
+          const radius = Math.max(3, Math.min(18, span * 0.16));
+          const route = cellRangeRoutesByKey[seg.routeKey];
+          const svgTop = rowRect.top + top;
+          const upperY = yMid - radius;
+          const lowerY = yMid + radius;
+          const topX = xCurve + (route ? cellRangeRouteLaneAt(cellRangeRoutes, route, svgTop + y1 + radius + 0.01) : 0) * CELL_RANGE_ROUTE_LANE_SPACING;
+          const upperX = xCurve + (route ? cellRangeRouteLaneAt(cellRangeRoutes, route, svgTop + upperY - 0.01) : 0) * CELL_RANGE_ROUTE_LANE_SPACING;
+          const lowerX = xCurve + (route ? cellRangeRouteLaneAt(cellRangeRoutes, route, svgTop + lowerY + 0.01) : 0) * CELL_RANGE_ROUTE_LANE_SPACING;
+          const bottomX = xCurve + (route ? cellRangeRouteLaneAt(cellRangeRoutes, route, svgTop + yBottom - radius - 0.01) : 0) * CELL_RANGE_ROUTE_LANE_SPACING;
+          const middleLane = route ? cellRangeRouteLaneAt(cellRangeRoutes, route, svgTop + yMid) : 0;
+          const xCusp = seg.x1 + depth + middleLane * CELL_RANGE_ROUTE_LANE_SPACING;
+          const connectorMid = (xCusp + seg.x2) / 2;
+          d = "M " + seg.x1 + " " + y1 +
+            " C " + topX + " " + y1 + ", " + topX + " " + (y1 + radius * 0.35) + ", " + topX + " " + (y1 + radius) +
+            cellRangeRoutedStem(cellRangeRoutes, route, y1 + radius, upperY, svgTop, xCurve) +
+            " C " + upperX + " " + upperY + ", " + upperX + " " + (yMid - radius * 0.35) + ", " + xCusp + " " + yMid +
+            " C " + lowerX + " " + (yMid + radius * 0.35) + ", " + lowerX + " " + lowerY + ", " + lowerX + " " + lowerY +
+            cellRangeRoutedStem(cellRangeRoutes, route, lowerY, yBottom - radius, svgTop, xCurve) +
+            " C " + bottomX + " " + (yBottom - radius * 0.35) + ", " + bottomX + " " + yBottom + ", " + seg.x1 + " " + yBottom +
+            " M " + xCusp + " " + yMid +
+            " C " + connectorMid + " " + yMid + ", " + connectorMid + " " + y2 + ", " + seg.x2 + " " + y2;
+        } else if (seg.xRun != null && seg.xRun > seg.x1 + 1) {
           const mid = (seg.xRun + seg.x2) / 2;
           d = "M " + seg.x1 + " " + y1 + " L " + seg.xRun + " " + y1 +
             " C " + mid + " " + y1 + ", " + mid + " " + y2 + ", " + seg.x2 + " " + y2;
@@ -1897,14 +2797,20 @@ async function makeHtmlSelfContained(html) {
           const mid = (seg.x1 + seg.x2) / 2;
           d = "M " + seg.x1 + " " + y1 + " C " + mid + " " + y1 + ", " + mid + " " + y2 + ", " + seg.x2 + " " + y2;
         }
+        const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        path.setAttribute("class", "note-connector-line");
         path.setAttribute("d", d);
-        path.setAttribute("fill", "none");
         path.setAttribute("stroke", seg.color);
-        path.setAttribute("stroke-width", seg.isBetween ? String(Math.max(seg.band, 1)) : "1.5");
-        path.setAttribute("opacity", "0.85");
-        svg.appendChild(path);
+        path.setAttribute("stroke-opacity", String(seg.opacity));
+        const lineGroup = document.createElementNS("http://www.w3.org/2000/svg", "g");
+        lineGroup.setAttribute("class", "note-connector-group" + (seg.isRangeBrace ? " cell-range-brace" : ""));
+        lineGroup.setAttribute("data-note", seg.noteId);
+        if (seg.isRangeBrace) lineGroup.setAttribute("data-anchor", seg.anchorIndex);
+        lineGroup.appendChild(path);
+        svg.appendChild(lineGroup);
       });
     });
+    applySelectedNoteVisuals();
     if (typeof updateNoteNav === "function") updateNoteNav();
   }
 
@@ -2024,11 +2930,66 @@ async function makeHtmlSelfContained(html) {
     });
   }
 
+  function normalizedCellRange(anchor) {
+    if (!anchor || anchor.target !== "cell_range") return null;
+    const start = cellIndexById(anchor.start_cell_id);
+    const end = cellIndexById(anchor.end_cell_id);
+    if (start < 0 || end < 0) return null;
+    return start <= end
+      ? { start: start, end: end, startCellId: String(anchor.start_cell_id), endCellId: String(anchor.end_cell_id) }
+      : { start: end, end: start, startCellId: String(anchor.end_cell_id), endCellId: String(anchor.start_cell_id) };
+  }
+
+  function cellRangeOverlapDepth() {
+    const events = [];
+    notes().forEach(function (n) {
+      const norm = normalizeNote(n, n.note_id);
+      (norm.anchors || []).forEach(function (anchor) {
+        const range = normalizedCellRange(anchor);
+        if (!range) return;
+        events.push({ at: range.start, delta: 1 });
+        events.push({ at: range.end, delta: -1 });
+      });
+    });
+    events.sort(function (a, b) {
+      if (a.at !== b.at) return a.at - b.at;
+      return b.delta - a.delta;
+    });
+    let active = 0;
+    let maximum = 0;
+    events.forEach(function (event) {
+      active += event.delta;
+      maximum = Math.max(maximum, active);
+    });
+    return maximum;
+  }
+
   function betweenCellAnchors() {
     const out = [];
     notes().forEach(function (n) {
       const norm = normalizeNote(n, n.note_id);
       (norm.anchors || []).forEach(function (a, ai) {
+        if (a.target === "cell_range") {
+          const range = normalizedCellRange(a);
+          if (!range) return;
+          [
+            { cell_id: range.startCellId, side: "above", range_boundary: "start" },
+            { cell_id: range.endCellId, side: "below", range_boundary: "end" }
+          ].forEach(function (boundary) {
+            out.push({
+              note_id: norm.note_id,
+              anchor_index: ai,
+              cell_id: boundary.cell_id,
+              side: boundary.side,
+              line: 0,
+              range_boundary: boundary.range_boundary,
+              color: norm.color,
+              opacity: noteOpacity(norm),
+              has_comment: !!((norm.header && String(norm.header).trim()) || (norm.comment && String(norm.comment).trim()))
+            });
+          });
+          return;
+        }
         if (a.target !== "between_cells" || a.cell_id == null || a.cell_id === "") return;
         out.push({
           note_id: norm.note_id,
@@ -2072,9 +3033,15 @@ async function makeHtmlSelfContained(html) {
       row.style.marginTop = "";
       row.style.marginBottom = "";
     });
+    const overlapDepth = cellRangeOverlapDepth();
+    const extraGap = Math.max(0, overlapDepth - 1) * CELL_RANGE_ROUTE_LANE_SPACING + "px";
+    const rootStyle = document.documentElement.style;
+    if (rootStyle && typeof rootStyle.setProperty === "function") rootStyle.setProperty("--range-brace-extra-gap", extraGap);
+    else if (rootStyle) rootStyle["--range-brace-extra-gap"] = extraGap;
     const marks = betweenCellAnchors();
+    const rootFontSize = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
     if (!marks.length) return;
-    const bar = 3;
+    const bar = Math.max(3, state.noteConnectorThickness * rootFontSize);
     document.querySelectorAll(".cells-stack").forEach(function (stack) {
       const rows = Array.prototype.slice.call(stack.querySelectorAll(":scope > .cell-row"));
       if (!rows.length) return;
@@ -2108,14 +3075,20 @@ async function makeHtmlSelfContained(html) {
           const section = owner.querySelector("section.cell") || owner;
           const el = document.createElement("mark");
           el.className = "between-cells-mark between-lines-mark note-hl";
+          if (b.range_boundary) el.classList.add("cell-range-boundary");
           el.setAttribute("data-note", String(b.note_id));
           el.setAttribute("data-anchor", String(b.anchor_index));
           if (b.has_comment) el.setAttribute("data-note-anchor", "1");
           el.setAttribute("data-between-cells", "1");
           el.setAttribute("data-side", b.side);
-          const bg = highlightBg(b);
+          if (b.range_boundary) el.setAttribute("data-range-boundary", b.range_boundary);
+          const bg = b.range_boundary ? safeHexColor(b.color) : highlightBg(b);
           el.style.setProperty("--between-color", bg);
           el.style.backgroundColor = bg;
+          if (b.range_boundary) {
+            el.style.setProperty("--between-cell-opacity", String(0.85 * noteOpacity(b)));
+            el.style.setProperty("--range-boundary-thickness", bar + "px");
+          }
           el.style.position = "absolute";
           el.style.height = bar + "px";
           // The bar takes one thickness. The other thickness, and the
@@ -2146,6 +3119,12 @@ async function makeHtmlSelfContained(html) {
   function diffViewForRoot(cellId, root) {
     const diff = diffMetadataForCell(cellId);
     if (!diff) return { source: cellSource(cellId), diff: null };
+    if (root && root.classList && (
+      root.classList.contains("markdown-diff-rendered") ||
+      (root.closest && root.closest(".markdown-diff-head-view"))
+    )) {
+      return { source: String(diff.right_source || ""), diff: null };
+    }
     const view = root && root.closest ? root.closest(".diff-source-view") : null;
     if (view && view.classList.contains("diff-filtered-source") && diff.variants && diff.variants.filtered) {
       return { source: String(diff.variants.filtered.source || ""), diff: diff.variants.filtered };
@@ -2153,7 +3132,7 @@ async function makeHtmlSelfContained(html) {
     if (view && view.classList.contains("diff-additions-source") && diff.variants && diff.variants.additions) {
       return { source: String(diff.variants.additions.source || ""), diff: diff.variants.additions };
     }
-    if (root && root.closest && root.closest(".diff-right-source")) {
+    if (root && root.classList && root.classList.contains("diff-right-source")) {
       return { source: String(diff.right_source || ""), diff: null };
     }
     return { source: cellSource(cellId), diff: diff };
@@ -2166,6 +3145,15 @@ async function makeHtmlSelfContained(html) {
     if (mode === "filtered" && diff.variants && diff.variants.filtered) return String(diff.variants.filtered.source || "");
     if (mode === "additions" && diff.variants && diff.variants.additions) return String(diff.variants.additions.source || "");
     if (mode === "off") return String(diff.right_source || "");
+    return cellSource(cellId);
+  }
+
+  function studentSourceForCell(cellId) {
+    const diff = diffMetadataForCell(cellId);
+    if (diff && diff.right_source != null) return String(diff.right_source);
+    const target = newNotebookTargetForCell(cellId);
+    const targetCell = target && exportCellById(target.cellId);
+    if (targetCell) return joinText(targetCell.source);
     return cellSource(cellId);
   }
 
@@ -2196,20 +3184,30 @@ async function makeHtmlSelfContained(html) {
       offset = newline + 1;
     }
     let projected = "";
-    const displayForRight = [];
-    const rightForDisplay = new Array(displaySource.length).fill(-1);
+    const displayForProjected = [];
     for (let i = 0; i < displaySource.length; i++) {
       if (!included[i]) continue;
-      rightForDisplay[i] = projected.length;
-      displayForRight.push(i);
+      displayForProjected.push(i);
       projected += displaySource[i];
     }
-    if (projected === rightSource + "\n" && displayForRight.length) {
-      const trailingDisplay = displayForRight.pop();
-      rightForDisplay[trailingDisplay] = -1;
+    if (projected === rightSource + "\n" && displayForProjected.length) {
+      displayForProjected.pop();
       projected = projected.slice(0, -1);
     }
-    if (projected !== rightSource) return null;
+    const rightForDisplay = new Array(displaySource.length).fill(-1);
+    const displayForRight = new Array(rightSource.length).fill(-1);
+    let rightOffset = 0;
+    for (let i = 0; i < projected.length; i++) {
+      const found = rightSource.indexOf(projected.charAt(i), rightOffset);
+      if (found < 0) {
+        if (i === projected.length - 1 && projected.charAt(i) === "\n") break;
+        return null;
+      }
+      const displayOffset = displayForProjected[i];
+      rightForDisplay[displayOffset] = found;
+      displayForRight[found] = displayOffset;
+      rightOffset = found + 1;
+    }
     return {
       rightForDisplay: rightForDisplay,
       displayForRight: displayForRight,
@@ -2225,7 +3223,26 @@ async function makeHtmlSelfContained(html) {
       },
       rightRangeToDisplay: function (start, end) {
         if (!(end > start) || start < 0 || end > displayForRight.length) return null;
-        return { start: displayForRight[start], end: displayForRight[end - 1] + 1 };
+        let first = -1, last = -1;
+        for (let i = start; i < end; i++) {
+          const di = displayForRight[i];
+          if (di < 0) continue;
+          if (first < 0) first = di;
+          last = di;
+        }
+        return first < 0 ? null : { start: first, end: last + 1 };
+      },
+      rightOffsetToDisplay: function (offset) {
+        if (!displayForRight.length) return -1;
+        offset = Math.max(0, Math.min(offset | 0, displayForRight.length - 1));
+        if (displayForRight[offset] >= 0) return displayForRight[offset];
+        for (let distance = 1; distance < displayForRight.length; distance++) {
+          const before = offset - distance;
+          const after = offset + distance;
+          if (before >= 0 && displayForRight[before] >= 0) return displayForRight[before];
+          if (after < displayForRight.length && displayForRight[after] >= 0) return displayForRight[after];
+        }
+        return -1;
       }
     };
   }
@@ -2271,6 +3288,27 @@ async function makeHtmlSelfContained(html) {
     return true;
   }
 
+  function selectionAnchorInStudentSource(cellId, anchor, displaySource, displayDiff) {
+    if (!anchor) return null;
+    const target = newNotebookTargetForCell(cellId);
+    if (!target) return null;
+    const rightSource = studentSourceForCell(cellId);
+    displaySource = String(displaySource || "");
+    if (displaySource !== rightSource) {
+      if (!projectDiffAnchorToRight(anchor, displaySource, displayDiff, rightSource)) return null;
+    } else {
+      const start = Array.isArray(anchor.range) ? Math.max(0, Number(anchor.range[0]) || 0) : -1;
+      const end = Array.isArray(anchor.range) ? Math.min(rightSource.length, Number(anchor.range[1]) || 0) : -1;
+      if (!(end > start)) return null;
+      anchor.substring = rightSource.slice(start, end);
+      if (!anchor.substring) return null;
+      anchor.range = [start, end];
+      anchor.occurrence = occurrenceAtOffset(rightSource, anchor.substring, start);
+    }
+    anchor.cell_id = target.cellId;
+    return anchor;
+  }
+
   function anchorRangeText(source, anchor) {
     if (!anchor || !Array.isArray(anchor.range) || anchor.range.length < 2) return "";
     const start = anchor.range[0] | 0;
@@ -2294,7 +3332,7 @@ async function makeHtmlSelfContained(html) {
       rightOffset += rightLines[line].length;
       rightOffset = Math.max(0, Math.min(rightOffset, Math.max(0, rightSource.length - 1)));
     }
-    const displayOffset = projection.displayForRight[Math.min(rightOffset, projection.displayForRight.length - 1)];
+    const displayOffset = projection.rightOffsetToDisplay(rightOffset);
     if (displayOffset == null || displayOffset < 0) return afterLine;
     if (afterLine < 0) {
       const lineNo = displaySource.slice(0, displayOffset).split("\n").length - 1;
@@ -2362,6 +3400,214 @@ async function makeHtmlSelfContained(html) {
     return spans;
   }
 
+  function joinDiffLines(lines) {
+    return lines && lines.length ? lines.join("\n") + "\n" : "";
+  }
+
+  function inlineDiffSide(line, runs, wantedStatus) {
+    let text = "";
+    let cursor = 0;
+    (runs || []).forEach(function (run) {
+      const start = Math.max(cursor, Math.min(line.length, Number(run.start) || 0));
+      const end = Math.max(start, Math.min(line.length, Number(run.end) || 0));
+      text += line.slice(cursor, start);
+      if (run.status === wantedStatus) text += line.slice(start, end);
+      cursor = end;
+    });
+    return text + line.slice(cursor);
+  }
+
+  function originalDiffSides(source, diff) {
+    const sourceLines = String(source || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+    if (sourceLines.length && sourceLines[sourceLines.length - 1] === "") sourceLines.pop();
+    const base = [];
+    const head = [];
+    sourceLines.forEach(function (line, index) {
+      const status = (diff.lines || [])[index] || " ";
+      if (status === "-") base.push(line);
+      else if (status === "+") head.push(line);
+      else if (status === "~") {
+        const runs = (diff.inline_runs || [])[index] || [];
+        base.push(inlineDiffSide(line, runs, "-"));
+        head.push(inlineDiffSide(line, runs, "+"));
+      } else {
+        base.push(line);
+        head.push(line);
+      }
+    });
+    return { base: joinDiffLines(base), head: joinDiffLines(head) };
+  }
+
+  function diffStatusFromLines(lines) {
+    if (!lines.length || lines.every(function (status) { return status === " "; })) return "equal";
+    if (lines.every(function (status) { return status === "-"; })) return "del";
+    if (lines.every(function (status) { return status === "+"; })) return "add";
+    return "change";
+  }
+
+  function additionsVariant(source, diff) {
+    const sourceLines = String(source || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+    if (sourceLines.length && sourceLines[sourceLines.length - 1] === "") sourceLines.pop();
+    const lines = [];
+    const statuses = [];
+    const inlineRuns = [];
+    sourceLines.forEach(function (line, index) {
+      const status = (diff.lines || [])[index] || " ";
+      if (status === "-") return;
+      if (status !== "~") {
+        lines.push(line);
+        statuses.push(status);
+        inlineRuns.push(null);
+        return;
+      }
+      const runs = (diff.inline_runs || [])[index] || [];
+      const mapped = [];
+      let text = "";
+      let cursor = 0;
+      runs.forEach(function (run) {
+        text += line.slice(cursor, run.start);
+        if (run.status === "+") {
+          const start = text.length;
+          text += line.slice(run.start, run.end);
+          mapped.push({ status: "+", start: start, end: text.length });
+        }
+        cursor = run.end;
+      });
+      text += line.slice(cursor);
+      lines.push(text);
+      statuses.push(mapped.length ? "~" : " ");
+      inlineRuns.push(mapped.length ? mapped : null);
+    });
+    return {
+      source: joinDiffLines(lines),
+      status: diffStatusFromLines(statuses),
+      lines: statuses,
+      inline_runs: inlineRuns
+    };
+  }
+
+  function lineRuns(statuses) {
+    const runs = [];
+    let index = 0;
+    while (index < statuses.length) {
+      const kind = statuses[index] === "-" ? "del" : statuses[index] === "+" ? "add" : "pad";
+      let end = index + 1;
+      while (end < statuses.length) {
+        const next = statuses[end] === "-" ? "del" : statuses[end] === "+" ? "add" : "pad";
+        if (next !== kind) break;
+        end++;
+      }
+      runs.push({ kind: kind, count: end - index });
+      index = end;
+    }
+    return runs;
+  }
+
+  function ensureDynamicDiffView(section, className) {
+    let view = section.querySelector("." + className);
+    if (view) return view;
+    const full = section.querySelector(".diff-full-source");
+    if (!full) return null;
+    view = document.createElement("div");
+    view.className = "diff-source-view " + className;
+    const wrap = document.createElement("div");
+    wrap.className = "source-wrap";
+    const pre = document.createElement("pre");
+    pre.className = "source annotatable";
+    pre.setAttribute("data-role", "cell-source");
+    pre.appendChild(document.createElement("code"));
+    wrap.appendChild(pre);
+    view.appendChild(wrap);
+    const right = section.querySelector(".diff-right-source");
+    full.parentNode.insertBefore(view, right || full.nextSibling);
+    return view;
+  }
+
+  function syncDynamicDiffChrome(view, variant) {
+    if (!view || !variant || variant.hidden) return;
+    let pre = view.querySelector("pre.source");
+    if (!pre) return;
+    let wrap = pre.parentElement;
+    if (!wrap || !wrap.classList.contains("source-wrap")) {
+      wrap = document.createElement("div");
+      wrap.className = "source-wrap";
+      pre.parentNode.insertBefore(wrap, pre);
+      wrap.appendChild(pre);
+    }
+    wrap.querySelectorAll(".diff-stripe-rail").forEach(function (node) { node.remove(); });
+    pre.querySelectorAll(".diff-line-tints").forEach(function (node) { node.remove(); });
+    const statuses = variant.lines || [];
+    const hasTint = statuses.some(function (status) { return status === "-" || status === "+"; });
+    const runs = lineRuns(statuses);
+    if (hasTint && variant.status !== "add" && variant.status !== "del") {
+      const rail = document.createElement("div");
+      rail.className = "diff-stripe-rail";
+      rail.setAttribute("aria-hidden", "true");
+      runs.forEach(function (run) {
+        const stripe = document.createElement("span");
+        stripe.className = "diff-stripe-run " + run.kind;
+        stripe.style.flex = run.count + " 0 0";
+        rail.appendChild(stripe);
+      });
+      wrap.insertBefore(rail, pre);
+    }
+    pre.classList.toggle("diff-lined", hasTint);
+    if (hasTint) {
+      const tints = document.createElement("span");
+      tints.className = "diff-line-tints";
+      tints.setAttribute("aria-hidden", "true");
+      runs.forEach(function (run) {
+        const tint = document.createElement("span");
+        tint.className = "diff-line-tint " + run.kind;
+        tint.style.flex = run.count + " 0 0";
+        tints.appendChild(tint);
+      });
+      pre.insertBefore(tints, pre.firstChild);
+    }
+  }
+
+  function applyDiffFilterPatterns(deletionPatterns, additionPatterns) {
+    if (!window.NotebookDiff || typeof window.NotebookDiff.mergeLines !== "function") {
+      throw new Error("The embedded diff engine is unavailable.");
+    }
+    deletionPatterns = Array.isArray(deletionPatterns) ? deletionPatterns.map(String) : [];
+    additionPatterns = Array.isArray(additionPatterns) ? additionPatterns.map(String) : [];
+    (state.notebook.cells || []).forEach(function (cell) {
+      const root = cell && cell.metadata && cell.metadata.ipynb_to_html;
+      const diff = root && root.diff;
+      if (!diff || !Array.isArray(diff.lines)) return;
+      const sides = originalDiffSides(cellSource(cell.id), diff);
+      const merged = window.NotebookDiff.mergeLines(sides.base, sides.head, {
+        ignoreDeletionPatterns: deletionPatterns,
+        ignoreAdditionPatterns: additionPatterns
+      });
+      diff.variants = diff.variants || {};
+      const filtered = merged.statuses.length ? {
+        source: joinDiffLines(merged.lines),
+        status: diffStatusFromLines(merged.statuses),
+        lines: merged.statuses,
+        inline_runs: merged.inlineRuns
+      } : { hidden: true };
+      diff.variants.filtered = filtered;
+      diff.variants.additions = filtered.hidden
+        ? { hidden: true }
+        : additionsVariant(filtered.source, filtered);
+      const section = document.querySelector('section.cell[data-cell-id="' + CSS.escape(String(cell.id)) + '"]');
+      const row = section && section.closest(".cell-row");
+      if (row) row.classList.toggle("diff-filtered-hidden", !!filtered.hidden);
+      if (!section || filtered.hidden) return;
+      const filteredView = ensureDynamicDiffView(section, "diff-filtered-source");
+      const additionsView = ensureDynamicDiffView(section, "diff-additions-source");
+      syncDynamicDiffChrome(filteredView, filtered);
+      syncDynamicDiffChrome(additionsView, diff.variants.additions);
+    });
+    state.diffIgnoreDeletionPatterns = deletionPatterns.slice();
+    state.diffIgnoreAdditionPatterns = additionPatterns.slice();
+    state.diffHasFilteredVariant = true;
+    applyClientHighlights({ diffVariantsOnly: true });
+    if (state.refreshDiffMode) state.refreshDiffMode();
+  }
+
   function diffDecorationClass(noteId) {
     const id = String(noteId || "");
     if (id.indexOf("__diff_del_") === 0) return "diff-inline diff-inline-del";
@@ -2415,22 +3661,29 @@ async function makeHtmlSelfContained(html) {
   }
 
   function newNotebookTargetForCell(cellId) {
-    if (exportCellById(cellId)) return { cellId: String(cellId), side: null };
     const diff = diffMetadataForCell(cellId);
     const targetId = diff && diff.note_target_cell_id;
     if (targetId != null && exportCellById(targetId)) {
       return { cellId: String(targetId), side: diff.note_target_side || "above" };
     }
+    if (exportCellById(cellId)) return { cellId: String(cellId), side: null };
     return null;
   }
 
   function normalizeAnchorToNewNotebook(anchor) {
     if (!anchor || anchor.target === "note") return anchor;
+    if (anchor.target === "cell_range") {
+      const startTarget = newNotebookTargetForCell(anchor.start_cell_id);
+      const endTarget = newNotebookTargetForCell(anchor.end_cell_id);
+      if (startTarget) anchor.start_cell_id = startTarget.cellId;
+      if (endTarget) anchor.end_cell_id = endTarget.cellId;
+      return anchor;
+    }
     const oldCellId = anchor.cell_id;
     const target = newNotebookTargetForCell(oldCellId);
     if (!target) return anchor;
     const targetCell = exportCellById(target.cellId);
-    const targetSource = targetCell ? joinText(targetCell.source) : "";
+    const targetSource = studentSourceForCell(target.cellId);
     const substring = String(anchor.substring || "");
     const occurrence = Math.max(0, Number(anchor.occurrence) || 0);
     if (anchor.target === "output" && targetCell) {
@@ -2632,7 +3885,7 @@ async function makeHtmlSelfContained(html) {
     document.querySelectorAll(".output-collapse-body img").forEach(function (img) {
       if (img._tallOutputLoad) return;
       img._tallOutputLoad = true;
-      if (!img.complete) img.addEventListener("load", syncTallOutputs);
+      if (!img.complete) img.addEventListener("load", refreshNoteGeometry);
     });
   }
 
@@ -2641,55 +3894,109 @@ async function makeHtmlSelfContained(html) {
       var collapse = ensureOutputCollapse(group);
       if (collapse) syncOutputCollapse(collapse);
     });
+    document.querySelectorAll(".deferred-output-slot > .output-collapse").forEach(function (collapse) {
+      syncOutputCollapse(collapse);
+    });
     bindOutputImageLoads();
   }
 
-  function applyClientHighlights() {
+  function clearRenderedUserMarks(root) {
+    if (!root) return;
+    Array.prototype.slice.call(root.querySelectorAll("mark.note-hl:not(.diff-inline)")).forEach(function (mark) {
+      const parent = mark.parentNode;
+      if (!parent) return;
+      while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
+      parent.removeChild(mark);
+      parent.normalize();
+    });
+  }
+
+  function refreshMarkdownSourceDiff(section, cellId, ctype, diffModeOnly, diffVariantsOnly) {
+    section.querySelectorAll("pre.source.annotatable").forEach(function (pre) {
+      if (diffModeOnly && !diffRootIsVisible(pre)) return;
+      if (diffVariantsOnly) {
+        const variantView = pre.closest(".diff-filtered-source,.diff-additions-source");
+        if (!variantView) return;
+      }
+      const view = diffViewForRoot(cellId, pre);
+      const viewSource = view.source;
+      const viewMatched = diffRootIsVisible(pre)
+        ? matchDiffAnchorsOnText(cellId, viewSource, view.diff, notes(), function (a) {
+            return a.target === "cell" && a.cell_id === cellId;
+          })
+        : [];
+      const styles = ctype === "code"
+        ? tokenStyleMap(viewSource)
+        : new Array(viewSource.length).fill(null);
+      const displayMatched = viewMatched.concat(diffDecorationsForCell(cellId, viewSource, view.diff));
+      const code = pre.querySelector("code") || pre;
+      code.innerHTML = renderStyledPlain(viewSource, styles, displayMatched);
+      if (diffRootIsVisible(pre)) placeBetweenMarkersAbsolute(pre, viewSource, cellId);
+    });
+  }
+
+  function wireMarkdownDiffToggles() {
+    document.addEventListener("click", function (event) {
+      const button = event.target && event.target.closest
+        ? event.target.closest("[data-markdown-diff-toggle]")
+        : null;
+      if (!button) return;
+      const section = button.closest("section.cell-md-diff");
+      if (!section) return;
+      const open = !section.classList.contains("markdown-source-open");
+      section.classList.toggle("markdown-source-open", open);
+      button.setAttribute("aria-pressed", open ? "true" : "false");
+      button.textContent = open ? "Rendered diff" : "Source diff";
+      applyClientHighlights();
+      refreshNoteGeometry();
+      updateDiffNav();
+    });
+  }
+
+  function applyClientHighlights(options) {
+    const diffModeOnly = !!(options && options.diffModeOnly);
+    const diffVariantsOnly = !!(options && options.diffVariantsOnly);
 
     document.querySelectorAll("section.cell").forEach(function (section) {
       const cellId = section.getAttribute("data-cell-id") || section.getAttribute("data-cell");
+      const source = cellSource(cellId);
       const ctype = cellType(cellId);
 
       if (ctype === "markdown") {
-        const root = section.querySelector(".md-rendered.annotatable");
-        if (root) {
-          const markdownSource = diffViewForRoot(cellId, root).source;
-          const markdownMatched = matchAnchorsOnText(markdownSource, notes(), function (a) {
-            return a.target === "cell" && a.cell_id === cellId;
-          });
-          let clean = (state.cellMarkdownHtml && state.cellMarkdownHtml[String(cellId)]) || "";
-          // Prefer live markdown render so heading/body emphasis always matches source
-          // (covers stale embeds / client fallbacks). Keep precomputed HTML as fallback.
-          try {
-            const live = commentMarkdownToHtml(markdownSource);
-            if (live && live.trim()) clean = live;
-          } catch (e) { /* keep clean */ }
-          root.innerHTML = clean || root.innerHTML;
-          applyMarksToRenderedRoot(root, markdownSource, markdownMatched);
-          placeBetweenMarkersAbsolute(root, markdownSource, cellId);
-        }
-      }
-      if (ctype !== "markdown" || section.querySelector("pre.source.annotatable")) {
-        section.querySelectorAll("pre.source.annotatable").forEach(function (pre) {
-          const view = diffViewForRoot(cellId, pre);
-          const viewSource = view.source;
-          const viewMatched = diffRootIsVisible(pre)
-            ? matchDiffAnchorsOnText(cellId, viewSource, view.diff, notes(), function (a) {
-                return a.target === "cell" && a.cell_id === cellId;
-              })
-            : [];
-          const styles = (ctype === "code")
-            ? tokenStyleMap(viewSource)
-            : new Array(viewSource.length).fill(null);
-          const displayMatched = viewMatched.concat(diffDecorationsForCell(cellId, viewSource, view.diff));
-          const html = renderStyledPlain(viewSource, styles, displayMatched);
-          const code = pre.querySelector("code") || pre;
-          code.innerHTML = html;
-          if (diffRootIsVisible(pre)) placeBetweenMarkersAbsolute(pre, viewSource, cellId);
+        refreshMarkdownSourceDiff(section, cellId, ctype, diffModeOnly, diffVariantsOnly);
+        if (diffModeOnly || diffVariantsOnly) return;
+        const diff = diffMetadataForCell(cellId);
+        const markdownSource = diff && diff.right_source != null
+          ? String(diff.right_source)
+          : source;
+        const matched = matchAnchorsOnText(markdownSource, notes(), function (a) {
+          return a.target === "cell" && a.cell_id === cellId;
         });
+        section.querySelectorAll(".md-rendered.annotatable").forEach(function (root) {
+          const semanticDiff = root.classList.contains("markdown-diff-rendered");
+          if (semanticDiff) {
+            clearRenderedUserMarks(root);
+          } else {
+            let clean = (state.cellMarkdownHtml && state.cellMarkdownHtml[String(cellId)]) || "";
+            // Prefer live markdown render so heading/body emphasis always matches source
+            // (covers stale embeds / client fallbacks). Keep precomputed HTML as fallback.
+            try {
+              const live = commentMarkdownToHtml(markdownSource);
+              if (live && live.trim()) clean = live;
+            } catch (e) { /* keep clean */ }
+            root.innerHTML = clean || root.innerHTML;
+          }
+          typesetMath(root);
+          applyMarksToRenderedRoot(root, markdownSource, matched);
+          if (diffRootIsVisible(root)) {
+            placeBetweenMarkersAbsolute(root, markdownSource, cellId);
+          }
+        });
+      } else {
+        refreshMarkdownSourceDiff(section, cellId, ctype, diffModeOnly, diffVariantsOnly);
       }
 
-      section.querySelectorAll(".annotatable-output").forEach(function (el) {
+      if (!diffModeOnly && !diffVariantsOnly) section.querySelectorAll(".annotatable-output").forEach(function (el) {
         const oi = parseInt(el.getAttribute("data-output-index"), 10);
         const text = outputText(cellId, oi) || syntheticOutputText(cellId);
         const matchedOut = matchAnchorsOnText(text, notes(), function (a) {
@@ -2698,21 +4005,26 @@ async function makeHtmlSelfContained(html) {
         if (el.classList.contains("html-out")) {
           const raw = outputRawHtml(cellId, oi) || syntheticOutputRawHtml(cellId);
           if (raw) el.innerHTML = sanitizeNotebookHtml(raw);
-          if (matchedOut.length) applyMarksToRenderedRoot(el, text, matchedOut);
+          if (matchedOut.length) {
+            typesetMath(el);
+            applyMarksToRenderedRoot(el, text, matchedOut);
+          }
         } else {
           const styles = new Array(text.length).fill(null);
           el.innerHTML = renderStyledPlain(text, styles, matchedOut);
         }
       });
     });
-    rebuildCellNotesRails();
-    typesetMath();
+    if (!diffModeOnly && !diffVariantsOnly) {
+      rebuildCellNotesRails();
+      typesetMath();
+    }
     placeBetweenCellMarkers();
-    syncTallOutputs();
+    if (!diffModeOnly && !diffVariantsOnly) syncTallOutputs();
     requestAnimationFrame(function () {
       placeBetweenCellMarkers();
       layoutNoteCards();
-      syncTallOutputs();
+      if (!diffModeOnly && !diffVariantsOnly) syncTallOutputs();
       if (typeof updateNoteNav === "function") updateNoteNav();
     });
     const metaNotes = document.getElementById("meta-notes-count");
@@ -2753,6 +4065,11 @@ async function makeHtmlSelfContained(html) {
         return;
       }
       if (node.nodeType !== 1) return;
+      if (node.classList && (
+        node.classList.contains("markdown-diff-old") ||
+        node.classList.contains("diff-inline-del") ||
+        node.classList.contains("markdown-diff-list-item-old")
+      )) return;
       if (node.classList && node.classList.contains("tex-math") && node.getAttribute("data-tex")) {
         parts.push({ text: node.getAttribute("data-tex"), node: node, kind: "tex" });
         return;
@@ -3039,10 +4356,11 @@ async function makeHtmlSelfContained(html) {
   }
 
   function mapSelectionToSource(cellId, root, range) {
-    const source = diffViewForRoot(cellId, root).source;
+    const view = diffViewForRoot(cellId, root);
+    const source = view.source;
     const ctype = cellType(cellId);
 
-    if (ctype === "code" || ctype === "raw" || root.matches("pre.source")) {
+    if (ctype === "code" || ctype === "raw") {
       // No KaTeX in code/raw â plain text selection is trustworthy
       const selected = range.toString().replace(/\r\n/g, "\n").replace(/\r/g, "\n");
       if (!selected) return null;
@@ -3056,9 +4374,15 @@ async function makeHtmlSelfContained(html) {
       } catch (e) {}
       const hit = occurrenceNear(source, selected, preOffset);
       if (hit) {
-        return { cell_id: cellId, substring: hit.substring, occurrence: hit.occurrence, range: [hit.start, hit.start + hit.substring.length], target: "cell" };
+        return selectionAnchorInStudentSource(cellId, {
+          cell_id: cellId,
+          substring: hit.substring,
+          occurrence: hit.occurrence,
+          range: [hit.start, hit.start + hit.substring.length],
+          target: "cell"
+        }, source, view.diff);
       }
-      return { cell_id: cellId, substring: selected, occurrence: 0, target: "cell" };
+      return null;
     }
 
     // Markdown: always map via DOM projection + data-tex (never toString for substring)
@@ -3069,13 +4393,13 @@ async function makeHtmlSelfContained(html) {
     const cellProj = (state.cellProjections && state.cellProjections[String(cellId)]) || null;
     const mapped = mapProjSliceToSource(source, cellProj, proj, offs);
     if (mapped) {
-      return {
+      return selectionAnchorInStudentSource(cellId, {
         cell_id: cellId,
         substring: mapped.substring,
         occurrence: mapped.occurrence,
         range: [mapped.start, mapped.start + mapped.substring.length],
         target: "cell"
-      };
+      }, source, view.diff);
     }
 
     // Last resort for non-math: soft wrappers (still not from toString of KaTeX)
@@ -3086,7 +4410,13 @@ async function makeHtmlSelfContained(html) {
       for (let i = 0; i < cands.length; i++) {
         const hit = occurrenceNear(source, cands[i], 0);
         if (hit) {
-          return { cell_id: cellId, substring: hit.substring, occurrence: hit.occurrence, range: [hit.start, hit.start + hit.substring.length], target: "cell" };
+          return selectionAnchorInStudentSource(cellId, {
+            cell_id: cellId,
+            substring: hit.substring,
+            occurrence: hit.occurrence,
+            range: [hit.start, hit.start + hit.substring.length],
+            target: "cell"
+          }, source, view.diff);
         }
       }
     }
@@ -3443,7 +4773,7 @@ async function makeHtmlSelfContained(html) {
     if (cellId == null || cellId === "" || cellId < 0) {
       return { error: "Select text in a notebook cell first." };
     }
-    const source = activeDiffSourceForCell(cellId);
+    const source = studentSourceForCell(cellId);
     let offset = 0;
     if (pending.substring) {
       const idx = findNth(source, pending.substring, pending.occurrence || 0);
@@ -3485,6 +4815,8 @@ async function makeHtmlSelfContained(html) {
 
   const backdrop = document.getElementById("note-modal");
   const fieldColor = document.getElementById("note-color");
+  const fieldColorAuto = document.getElementById("note-color-auto");
+  const fieldColorMode = document.getElementById("note-color-mode");
   const fieldOpacity = document.getElementById("note-opacity");
   const fieldOpacityVal = document.getElementById("note-opacity-val");
   const fieldHeader = document.getElementById("note-header");
@@ -3496,6 +4828,23 @@ async function makeHtmlSelfContained(html) {
   let attachPickActive = false;
   let attachPickPending = null;
   let modalBaseData = null;
+  let modalColorMode = null;
+
+  function setModalColorMode(mode) {
+    modalColorMode = mode === "manual" ? "manual" : (mode === "auto" ? "auto" : null);
+    if (fieldColorMode) {
+      fieldColorMode.textContent = modalColorMode === "manual"
+        ? "Manual color"
+        : (modalColorMode === "auto" ? "Automatic color" : "Stored color");
+    }
+    if (fieldColorAuto) {
+      fieldColorAuto.hidden = !state.autoColorNotes;
+      fieldColorAuto.disabled = !!fieldColor.disabled || modalColorMode === "auto";
+    }
+  }
+
+  if (fieldColor) fieldColor.addEventListener("input", function () { setModalColorMode("manual"); });
+  if (fieldColorAuto) fieldColorAuto.addEventListener("click", function () { setModalColorMode("auto"); });
 
   function syncOpacityLabel() {
     if (fieldOpacityVal && fieldOpacity) {
@@ -3526,6 +4875,7 @@ async function makeHtmlSelfContained(html) {
     if (fieldOpacity) fieldOpacity.disabled = lockMeta;
     if (fieldHeader) fieldHeader.disabled = lockMeta;
     if (fieldComment) fieldComment.disabled = lockMeta;
+    if (fieldColorAuto) fieldColorAuto.disabled = lockMeta || modalColorMode === "auto";
   }
 
   function updateAttachPickedLabel() {
@@ -3543,6 +4893,7 @@ async function makeHtmlSelfContained(html) {
   function fillMetaFromNote(n) {
     if (!n) return;
     fieldColor.value = n.color || DEFAULT_NOTE_COLOR;
+    setModalColorMode(n.color_mode === "manual" ? "manual" : (state.autoColorNotes ? "auto" : n.color_mode));
     if (fieldOpacity) {
       fieldOpacity.value = String(noteOpacity(n));
       syncOpacityLabel();
@@ -3570,6 +4921,8 @@ async function makeHtmlSelfContained(html) {
 
   function applyPlacementToModal(placement) {
     if (!modalBaseData) return false;
+    backdrop.dataset.startCellId = "";
+    backdrop.dataset.endCellId = "";
     if (placement === "cell-above" || placement === "cell-below") {
       const srcPending = pending || attachPickPending || modalBaseData;
       const built = buildAnchorFromPlacement(srcPending, placement);
@@ -3671,6 +5024,8 @@ async function makeHtmlSelfContained(html) {
     backdrop.dataset.outputIndex = data.output_index != null ? String(data.output_index) : "";
     backdrop.dataset.afterLine = "";
     backdrop.dataset.side = "";
+    backdrop.dataset.startCellId = data.start_cell_id != null ? String(data.start_cell_id) : "";
+    backdrop.dataset.endCellId = data.end_cell_id != null ? String(data.end_cell_id) : "";
     return true;
   }
 
@@ -3731,12 +5086,18 @@ async function makeHtmlSelfContained(html) {
   const placeOnlyBelow = document.getElementById("place-only-below");
   const placeOnlyCellAbove = document.getElementById("place-only-cell-above");
   const placeOnlyCellBelow = document.getElementById("place-only-cell-below");
+  const placeOnlyCellRange = document.getElementById("place-only-cell-range");
+  const cellRangePickBanner = document.getElementById("cell-range-pick-banner");
   const placementPreview = document.getElementById("placement-preview");
   const placementAttachLabel = document.getElementById("placement-attach-label");
   let placementPending = null;
   let placementTargetId = null;
+  let cellRangePickActive = false;
+  let cellRangePickStartId = null;
+  let cellRangePickContext = null;
 
   function placementOnlyValue() {
+    if (placeOnlyCellRange && placeOnlyCellRange.checked) return "cell-range";
     if (placeOnlyCellAbove && placeOnlyCellAbove.checked) return "cell-above";
     if (placeOnlyCellBelow && placeOnlyCellBelow.checked) return "cell-below";
     if (placeOnlyAbove && placeOnlyAbove.checked) return "above";
@@ -3747,7 +5108,7 @@ async function makeHtmlSelfContained(html) {
   function selectionLineForInfo(info) {
     if (!info) return 0;
     const cellId = info.cell_id != null ? info.cell_id : info.cell;
-    const source = cellSource(cellId);
+    const source = studentSourceForCell(cellId);
     let offset = null;
     if (Array.isArray(info.range) && info.range.length) {
       offset = Math.max(0, Number(info.range[0]) || 0);
@@ -3763,6 +5124,13 @@ async function makeHtmlSelfContained(html) {
   }
 
   function buildAnchorFromPlacement(info, placement) {
+    if (info && info.target === "cell_range") {
+      return {
+        target: "cell_range",
+        start_cell_id: String(info.start_cell_id || ""),
+        end_cell_id: String(info.end_cell_id || "")
+      };
+    }
     if (placement === "cell-above" || placement === "cell-below") {
       if (!info || info.target === "note" || info.target === "output") {
         return { error: "Between-cells anchors attach to a notebook cell. Select text in a code or markdown cell." };
@@ -3788,7 +5156,7 @@ async function makeHtmlSelfContained(html) {
       if (cellId == null || cellId === "") {
         return { error: "Select text in a notebook cell first." };
       }
-      const source = cellSource(cellId);
+      const source = studentSourceForCell(cellId);
       let offset = Array.isArray(info.range) ? Math.max(0, Number(info.range[0]) || 0) : 0;
       if (!Array.isArray(info.range) && info.substring) {
         const idx = findNth(source, info.substring, info.occurrence || 0);
@@ -3825,6 +5193,10 @@ async function makeHtmlSelfContained(html) {
   function syncPlacementPreview() {
     if (!placementPending || !placementPreview) return;
     const placement = placementOnlyValue();
+    if (placement === "cell-range") {
+      placementPreview.textContent = "Choose the first and last included cells after continuing.";
+      return;
+    }
     const a = buildAnchorFromPlacement(placementPending, placement);
     if (a.error) {
       placementPreview.textContent = a.error;
@@ -3892,6 +5264,10 @@ async function makeHtmlSelfContained(html) {
       placeOnlyCellBelow.disabled = !allowBetween;
       placeOnlyCellBelow.checked = false;
     }
+    if (placeOnlyCellRange) {
+      placeOnlyCellRange.disabled = false;
+      placeOnlyCellRange.checked = false;
+    }
     syncPlacementPreview();
     if (placementBackdrop) placementBackdrop.classList.add("open");
     selBar.classList.remove("open");
@@ -3908,10 +5284,109 @@ async function makeHtmlSelfContained(html) {
     return !!(placementBackdrop && placementBackdrop.classList.contains("open"));
   }
 
+  function endCellRangePickMode() {
+    cellRangePickActive = false;
+    cellRangePickStartId = null;
+    cellRangePickContext = null;
+    document.body.classList.remove("cell-range-pick-mode");
+    document.querySelectorAll(".cell-row.range-pick-start").forEach(function (row) {
+      row.classList.remove("range-pick-start");
+    });
+    if (cellRangePickBanner) cellRangePickBanner.hidden = true;
+  }
+
+  function beginCellRangePickMode(context) {
+    endCellRangePickMode();
+    cellRangePickActive = true;
+    cellRangePickContext = context;
+    document.body.classList.add("cell-range-pick-mode");
+    if (cellRangePickBanner) {
+      cellRangePickBanner.textContent = "Click the first cell in the range · Esc to cancel";
+      cellRangePickBanner.hidden = false;
+    }
+    if (selBar) selBar.classList.remove("open");
+    const selection = window.getSelection && window.getSelection();
+    if (selection && selection.removeAllRanges) selection.removeAllRanges();
+  }
+
+  function finishCellRangePick(startCellId, endCellId) {
+    const startIndex = cellIndexById(startCellId);
+    const endIndex = cellIndexById(endCellId);
+    if (startIndex < 0 || endIndex < 0) return;
+    const anchor = {
+      target: "cell_range",
+      start_cell_id: startIndex <= endIndex ? String(startCellId) : String(endCellId),
+      end_cell_id: startIndex <= endIndex ? String(endCellId) : String(startCellId)
+    };
+    const context = cellRangePickContext || { intent: "create", pendingSelections: [] };
+    endCellRangePickMode();
+    if (context.intent === "queue") {
+      const startingSeveral = pendingSelections.length === 0;
+      pendingSelections.push(anchor);
+      pending = null;
+      refreshPendingSelectionHighlights();
+      updateSelBarLabels();
+      if (startingSeveral) showMultiAnchorHint();
+      return;
+    }
+    const batch = (context.pendingSelections || []).map(function (item) { return Object.assign({}, item); });
+    batch.push(anchor);
+    const data = Object.assign({}, anchor, { selection_batch: batch });
+    if (context.intent === "attach-pick") {
+      beginAttachPickMode(Object.assign({}, data, { placement: "selection" }));
+      return;
+    }
+    if (context.intent === "attach" && context.targetId != null) {
+      const note = notes().find(function (item) { return item.note_id === context.targetId; });
+      if (!note) {
+        alert("Note no longer exists.");
+        return;
+      }
+      const norm = normalizeNote(note, note.note_id);
+      norm.anchors = norm.anchors.concat([anchor]);
+      replaceNoteInPlace(note, norm);
+      persistAndRefresh();
+      return;
+    }
+    pendingSelections = [];
+    pending = null;
+    clearPendingSelectionHighlights();
+    updateSelBarLabels();
+    openModal("add", data, { attachMode: false, lockMode: false });
+    setPlacementUI("selection", { hide: true });
+    applyPlacementToModal("selection");
+  }
+
+  document.body.addEventListener("click", function (ev) {
+    if (!cellRangePickActive) return;
+    const row = ev.target.closest && ev.target.closest(".cell-row[data-cell-id]");
+    if (!row) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const cellId = row.getAttribute("data-cell-id");
+    if (!cellRangePickStartId) {
+      cellRangePickStartId = cellId;
+      row.classList.add("range-pick-start");
+      if (cellRangePickBanner) cellRangePickBanner.textContent = "Click the last cell in the range · Esc to cancel";
+      return;
+    }
+    finishCellRangePick(cellRangePickStartId, cellId);
+  }, true);
+
   function confirmPlacementAttach() {
     if (!placementPending) return;
     const intent = placementPending.intent || "attach";
     const placement = placementOnlyValue();
+    if (placement === "cell-range") {
+      const context = {
+        intent: intent,
+        targetId: placementTargetId,
+        pendingSelections: pendingSelections.map(function (item) { return Object.assign({}, item); })
+      };
+      closePlacementModal();
+      beginCellRangePickMode(context);
+      return;
+    }
     function takePlacedSelection() {
       const current = Object.assign({}, placementPending, { placement: placement });
       delete current.intent;
@@ -3985,6 +5460,7 @@ async function makeHtmlSelfContained(html) {
   if (placeOnlyBelow) placeOnlyBelow.addEventListener("change", syncPlacementPreview);
   if (placeOnlyCellAbove) placeOnlyCellAbove.addEventListener("change", syncPlacementPreview);
   if (placeOnlyCellBelow) placeOnlyCellBelow.addEventListener("change", syncPlacementPreview);
+  if (placeOnlyCellRange) placeOnlyCellRange.addEventListener("change", syncPlacementPreview);
   const placementCancel = document.getElementById("placement-cancel");
   const placementConfirm = document.getElementById("placement-confirm");
   if (placementCancel) placementCancel.addEventListener("click", closePlacementModal);
@@ -4025,7 +5501,7 @@ async function makeHtmlSelfContained(html) {
     const prev = Math.max(0, Number(anchor.occurrence) || 0);
     anchor.occurrence = occurrence;
     if (occurrence === prev) return null;
-    if (!anchor.substring || anchor.target === "between_lines" || anchor.target === "between_cells") return null;
+    if (!anchor.substring || anchor.target === "between_lines" || anchor.target === "between_cells" || anchor.target === "cell_range") return null;
     const start = findNth(anchorTextForRange(anchor), anchor.substring, occurrence);
     if (start < 0) return "That occurrence of this text was not found.";
     anchor.range = [start, start + anchor.substring.length];
@@ -4076,6 +5552,9 @@ async function makeHtmlSelfContained(html) {
       if (backdrop.dataset.line != null && backdrop.dataset.line !== "") {
         a.line = Math.max(0, parseInt(backdrop.dataset.line, 10) || 0);
       }
+    } else if (target === "cell_range") {
+      a.start_cell_id = backdrop.dataset.startCellId || "";
+      a.end_cell_id = backdrop.dataset.endCellId || "";
     } else {
       a.cell_id = backdrop.dataset.cellId || backdrop.dataset.cell || null;
     }
@@ -4096,9 +5575,11 @@ async function makeHtmlSelfContained(html) {
     }
     if (focusAnchorIndex < 0 || focusAnchorIndex >= anchors.length) focusAnchorIndex = 0;
     const a = anchors[focusAnchorIndex];
-    fieldPreview.textContent = a.substring || "";
+    fieldPreview.textContent = a.target === "cell_range"
+      ? "Cells " + (a.start_cell_id || "?") + " → " + (a.end_cell_id || "?")
+      : (a.substring || "");
     fieldOcc.value = String(a.occurrence || 0);
-    fieldOcc.disabled = false;
+    fieldOcc.disabled = a.target === "cell_range" || a.target === "between_lines" || a.target === "between_cells";
   }
 
   function renderAnchorsEditor(note) {
@@ -4158,6 +5639,9 @@ async function makeHtmlSelfContained(html) {
       attachTargetId = null;
     }
     fieldColor.value = data.color || DEFAULT_NOTE_COLOR;
+    setModalColorMode(isEdit
+      ? (data.color_mode === "manual" ? "manual" : (state.autoColorNotes ? "auto" : data.color_mode))
+      : (state.autoColorNotes ? "auto" : null));
     if (fieldOpacity) {
       if (isEdit) {
         fieldOpacity.value = String(noteOpacity(data));
@@ -4188,6 +5672,10 @@ async function makeHtmlSelfContained(html) {
           : "Between cells, in the gap below this cell";
         fieldOcc.value = "0";
         fieldOcc.disabled = true;
+      } else if (a.target === "cell_range") {
+        fieldPreview.textContent = "Cells " + (a.start_cell_id || "?") + " → " + (a.end_cell_id || "?");
+        fieldOcc.value = "0";
+        fieldOcc.disabled = true;
       } else {
         fieldPreview.textContent = a.substring || "";
         fieldOcc.value = String(a.occurrence || 0);
@@ -4201,6 +5689,8 @@ async function makeHtmlSelfContained(html) {
       backdrop.dataset.afterLine = a.after_line != null ? String(a.after_line) : "";
       backdrop.dataset.side = a.side === "above" || a.side === "below" ? a.side : "";
       backdrop.dataset.line = a.line != null ? String(a.line) : "";
+      backdrop.dataset.startCellId = a.start_cell_id != null ? String(a.start_cell_id) : "";
+      backdrop.dataset.endCellId = a.end_cell_id != null ? String(a.end_cell_id) : "";
       renderAnchorsEditor(data);
       setPlacementUI("selection", { hide: true });
     } else {
@@ -4231,7 +5721,8 @@ async function makeHtmlSelfContained(html) {
         : (attachMode ? "Attach to existing note"
           : (selectedPlacement() !== "selection" || data.target === "between_lines" ? "Add between-lines note"
             : (data.target === "note" ? "Add nested note"
-              : (data.target === "output" ? "Add output note" : "Make a note"))));
+              : (data.target === "output" ? "Add output note"
+                : (data.target === "cell_range" ? "Add cell-range note" : "Make a note")))));
     const delBtn = document.getElementById("modal-delete");
     if (delBtn) delBtn.style.display = isEdit ? "" : "none";
     backdrop.classList.add("open");
@@ -4245,6 +5736,7 @@ async function makeHtmlSelfContained(html) {
     focusAnchorIndex = 0;
     attachTargetId = null;
     modalBaseData = null;
+    modalColorMode = null;
     hideAnchorsEditor();
     setAttachModeUI(false, false);
     updateAttachPickedLabel();
@@ -4254,6 +5746,23 @@ async function makeHtmlSelfContained(html) {
   document.getElementById("modal-cancel").addEventListener("click", closeModal);
   backdrop.addEventListener("click", function (ev) {
     if (ev.target === backdrop) closeModal();
+  });
+
+  document.body.addEventListener("pointerover", function (ev) {
+    if (!state.noteFocusHighlighting || attachPickActive || cellRangePickActive) return;
+    const card = ev.target.closest && ev.target.closest(".note-card[data-note]");
+    if (!card || (ev.relatedTarget && card.contains(ev.relatedTarget))) return;
+    hoveredNoteId = String(card.getAttribute("data-note"));
+    applySelectedNoteVisuals();
+  });
+
+  document.body.addEventListener("pointerout", function (ev) {
+    const card = ev.target.closest && ev.target.closest(".note-card[data-note]");
+    if (!card || (ev.relatedTarget && card.contains(ev.relatedTarget))) return;
+    if (hoveredNoteId === String(card.getAttribute("data-note"))) {
+      hoveredNoteId = null;
+      applySelectedNoteVisuals();
+    }
   });
 
   function modalIsOpen() {
@@ -4280,6 +5789,11 @@ async function makeHtmlSelfContained(html) {
 
   document.addEventListener("keydown", function (ev) {
     const key = ev.key;
+    if (key === "Escape" && cellRangePickActive) {
+      ev.preventDefault();
+      endCellRangePickMode();
+      return;
+    }
     if (key === "Escape" && attachPickActive) {
       ev.preventDefault();
       endAttachPickMode();
@@ -4306,7 +5820,13 @@ async function makeHtmlSelfContained(html) {
       }
       return;
     }
-    if (!modalIsOpen()) return;
+    if (!modalIsOpen()) {
+      if (key === "Escape" && selectedNoteId != null) {
+        ev.preventDefault();
+        selectNote(null);
+      }
+      return;
+    }
     const mod = ev.ctrlKey || ev.metaKey;
     if (key === "Escape") {
       ev.preventDefault();
@@ -4344,6 +5864,7 @@ async function makeHtmlSelfContained(html) {
     state.notes = notes().map(function (n, i) {
       return normalizeNote(n, n.note_id != null ? n.note_id : i);
     });
+    recolorAutoNotes();
     applyClientHighlights();
   }
 
@@ -4371,6 +5892,7 @@ async function makeHtmlSelfContained(html) {
       if (n) {
         const norm = normalizeNote(n, n.note_id);
         norm.color = color;
+        norm.color_mode = modalColorMode;
         norm.opacity = opacity;
         norm.header = header;
         norm.comment = comment;
@@ -4417,6 +5939,7 @@ async function makeHtmlSelfContained(html) {
         const note = normalizeNote({
           note_id: maxId + 1,
           color: color,
+          color_mode: modalColorMode,
           opacity: opacity,
           header: header,
           comment: comment,
@@ -4448,6 +5971,7 @@ async function makeHtmlSelfContained(html) {
   }
 
   function removeNoteById(id) {
+    if (selectedNoteId != null && String(selectedNoteId) === String(id)) selectedNoteId = null;
     state.notes = notes().filter(function (x) {
       if (x.note_id === id) return false;
       const norm = normalizeNote(x, x.note_id);
@@ -4534,6 +6058,23 @@ async function makeHtmlSelfContained(html) {
     completeAttachPick(id);
   }, true);
 
+  document.body.addEventListener("click", function (ev) {
+    if (attachPickActive || cellRangePickActive) return;
+    const card = ev.target.closest && ev.target.closest(".note-card[data-note]");
+    if (card) {
+      selectNote(card.getAttribute("data-note"));
+      return;
+    }
+    if (ev.target.closest && ev.target.closest(".modal, .toolbar, .sel-bar, .viewport-nav, button, input, textarea, select, a")) {
+      return;
+    }
+    if (ev.target === document.body ||
+        (ev.target.classList && ev.target.classList.contains("page")) ||
+        (ev.target.closest && ev.target.closest(".cell, .cell-row, .cells-stack, .notes-cascade"))) {
+      selectNote(null);
+    }
+  });
+
   // Edit via right-click on highlight or note card (suppress browser menu)
   document.body.addEventListener("contextmenu", function (ev) {
     if (notesLocked) return;
@@ -4594,6 +6135,7 @@ async function makeHtmlSelfContained(html) {
     return normalizeNote(n, n.note_id != null ? n.note_id : i);
   });
   resolveNotesCellIds(state.notes);
+  recolorAutoNotes();
 
   // ---- Shared viewport jump/count helper (notes nav + diff nav) ----
   function classifyViewportTargets(targets) {
@@ -4675,6 +6217,7 @@ async function makeHtmlSelfContained(html) {
     if (!hit) return;
     const el = (opts.resolve && opts.resolve(hit.id)) || hit.el;
     if (!el) return;
+    activeViewportJump = { el: el, until: performance.now() + 2000 };
     scrollViewportToElement(el);
     flashViewportTarget(el, opts.flashClass);
     setTimeout(opts.update, 350);
@@ -4984,23 +6527,271 @@ async function makeHtmlSelfContained(html) {
     updateDiffNav();
   }
 
+  function replaceNotebookWindow(entries) {
+    entries = Array.isArray(entries) ? entries : [];
+    const cells = [];
+    const exportCells = [];
+    const markdown = {};
+    const projections = {};
+    let metadata = {};
+    let exportMetadata = {};
+    entries.forEach(function (entry) {
+      const payload = entry && entry.payload ? entry.payload : entry;
+      if (!payload) return;
+      const notebook = payload.notebook || {};
+      const exportNotebook = payload.exportNotebook || {};
+      if (notebook.metadata) metadata = notebook.metadata;
+      if (exportNotebook.metadata) exportMetadata = exportNotebook.metadata;
+      (notebook.cells || []).forEach(function (cell) { cells.push(cell); });
+      (exportNotebook.cells || []).forEach(function (cell) { exportCells.push(cell); });
+      Object.assign(markdown, payload.cellMarkdownHtml || {});
+      Object.assign(projections, payload.cellProjections || {});
+    });
+    state.notebook = {
+      nbformat: state.notebook && state.notebook.nbformat || 4,
+      nbformat_minor: state.notebook && state.notebook.nbformat_minor || 5,
+      metadata: metadata,
+      cells: cells
+    };
+    state.exportNotebook = {
+      nbformat: state.exportNotebook && state.exportNotebook.nbformat || 4,
+      nbformat_minor: state.exportNotebook && state.exportNotebook.nbformat_minor || 5,
+      metadata: exportMetadata,
+      cells: exportCells.length ? exportCells : cells
+    };
+    state.cellMarkdownHtml = markdown;
+    state.cellProjections = projections;
+    ensureNotebookCellIds();
+    applyClientHighlights();
+    observeNoteGeometry();
+    syncTallOutputs();
+    if (typeof state.refreshDiffMode === "function") state.refreshDiffMode();
+    updateNoteNav();
+    updateDiffNav();
+    window.dispatchEvent(new CustomEvent("noted:virtual-window-changed", {
+      detail: { cellCount: cells.length, chunkCount: entries.length }
+    }));
+  }
+
+  function deferredOutputSlot(outputId) {
+    const value = String(outputId == null ? "" : outputId);
+    const escaped = window.CSS && typeof window.CSS.escape === "function"
+      ? window.CSS.escape(value)
+      : value.replace(/["\\]/g, "\\$&");
+    return document.querySelector('[data-deferred-output-id="' + escaped + '"]');
+  }
+
+  function setDeferredNotebookOutput(descriptor, output) {
+    if (!descriptor) return;
+    const index = cellIndexById(descriptor.cellId);
+    const cell = index >= 0 && state.notebook && state.notebook.cells
+      ? state.notebook.cells[index]
+      : null;
+    if (!cell) return;
+    const synthetic = cell.metadata && cell.metadata.ipynb_to_html && cell.metadata.ipynb_to_html.synthetic === "output";
+    if (synthetic) {
+      cell.metadata.ipynb_to_html.output = output || null;
+      return;
+    }
+    cell.outputs = Array.isArray(cell.outputs) ? cell.outputs : [];
+    cell.outputs[Math.max(0, Number(descriptor.outputIndex) || 0)] = output || null;
+  }
+
+  function deferredImagesReady(root) {
+    const images = Array.from(root.querySelectorAll("img"));
+    return Promise.all(images.map(function (image) {
+      if (typeof image.decode === "function") return image.decode().catch(function () {});
+      if (image.complete) return Promise.resolve();
+      return new Promise(function (resolve) {
+        image.addEventListener("load", resolve, { once: true });
+        image.addEventListener("error", resolve, { once: true });
+      });
+    }));
+  }
+
+  function twoLayoutFrames() {
+    return new Promise(function (resolve) {
+      requestAnimationFrame(function () { requestAnimationFrame(resolve); });
+    });
+  }
+
+  const deferredOutputPreparations = new Map();
+
+  function discardDeferredOutputPreparation(outputId) {
+    const key = String(outputId == null ? "" : outputId);
+    const preparation = deferredOutputPreparations.get(key);
+    if (!preparation) return;
+    deferredOutputPreparations.delete(key);
+    preparation.promise.then(function (prepared) {
+      if (prepared && prepared.host) prepared.host.remove();
+    }, function () {});
+  }
+
+  function prepareDeferredOutput(descriptor, payload, requestedWidth) {
+    const slot = deferredOutputSlot(descriptor && descriptor.id);
+    const width = Math.max(1, Number(requestedWidth) || (slot && slot.getBoundingClientRect().width) || 1);
+    const key = String(descriptor && descriptor.id != null ? descriptor.id : "");
+    const existing = deferredOutputPreparations.get(key);
+    if (existing && Math.abs(existing.width - width) <= 2) return existing.promise;
+    if (existing) discardDeferredOutputPreparation(key);
+    const host = document.createElement("div");
+    host.className = "outputs deferred-output-measure-host";
+    host.style.cssText = "position:fixed;left:-100000px;top:0;width:" + width +
+      "px;height:auto;max-height:none;margin:0;display:flow-root;overflow:visible;visibility:hidden;pointer-events:none;contain:none;z-index:-1";
+    host.innerHTML = String(payload && payload.html || "");
+    document.body.appendChild(host);
+    const fonts = document.fonts && document.fonts.ready
+      ? Promise.resolve(document.fonts.ready).catch(function () {})
+      : Promise.resolve();
+    const preparation = { width: width, promise: null };
+    preparation.promise = Promise.all([deferredImagesReady(host), fonts]).then(twoLayoutFrames).then(function () {
+      const rect = host.getBoundingClientRect();
+      const height = Math.max(host.scrollHeight || 0, rect.height || 0);
+      return {
+        host: host,
+        owner: preparation,
+        width: width,
+        naturalHeight: Math.max(1, Math.ceil(height))
+      };
+    }).catch(function (error) {
+      if (deferredOutputPreparations.get(key) === preparation) deferredOutputPreparations.delete(key);
+      host.remove();
+      throw error;
+    });
+    deferredOutputPreparations.set(key, preparation);
+    return preparation.promise;
+  }
+
+  function measureDeferredOutput(descriptor, payload, requestedWidth) {
+    return prepareDeferredOutput(descriptor, payload, requestedWidth).then(function (prepared) {
+      return { width: prepared.width, naturalHeight: prepared.naturalHeight };
+    });
+  }
+
+  function applyDeferredTallPresentation(slot) {
+    const rows = Array.from(slot.childNodes);
+    const collapse = document.createElement("div");
+    collapse.className = "output-collapse";
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "output-collapse-toggle";
+    toggle.setAttribute("aria-expanded", "false");
+    toggle.textContent = "Show tall output";
+    const body = document.createElement("div");
+    body.className = "output-collapse-body";
+    rows.forEach(function (row) { body.appendChild(row); });
+    collapse.appendChild(toggle);
+    collapse.appendChild(body);
+    slot.replaceChildren(collapse);
+    slot.style.height = "auto";
+    slot.style.overflow = "visible";
+    bindOutputCollapseToggle(collapse);
+    syncOutputCollapse(collapse);
+    toggle.addEventListener("click", function () {
+      requestAnimationFrame(function () {
+        placeBetweenCellMarkers();
+        layoutNoteCards();
+        updateNoteNav();
+      });
+    });
+  }
+
+  function hydrateDeferredOutput(descriptor, payload, reservedHeight) {
+    const slot = deferredOutputSlot(descriptor && descriptor.id);
+    if (!slot || slot.dataset.deferredOutputState === "hydrated") return Promise.resolve(null);
+    const height = Math.max(1, Number(reservedHeight) || Number(descriptor.height) || slot.getBoundingClientRect().height || 240);
+    slot.style.height = height + "px";
+    slot.style.overflow = "hidden";
+    const width = Math.max(1, slot.clientWidth || slot.getBoundingClientRect().width || 1);
+    return prepareDeferredOutput(descriptor, payload, width).then(function (prepared) {
+      if (!slot.isConnected || slot.dataset.deferredOutputState === "hydrated") {
+        discardDeferredOutputPreparation(descriptor && descriptor.id);
+        return null;
+      }
+      const previousVisibility = slot.style.visibility;
+      slot.style.visibility = "hidden";
+      try {
+        slot.replaceChildren.apply(slot, Array.from(prepared.host.childNodes));
+        prepared.host.remove();
+        const key = String(descriptor && descriptor.id != null ? descriptor.id : "");
+        if (deferredOutputPreparations.get(key) === prepared.owner) {
+          deferredOutputPreparations.delete(key);
+        }
+        slot.dataset.deferredOutputState = "hydrated";
+        setDeferredNotebookOutput(descriptor, payload && payload.output);
+        if (state.notes && state.notes.length) applyClientHighlights();
+        applyDeferredTallPresentation(slot);
+        syncTallOutputs();
+        placeBetweenCellMarkers();
+        layoutNoteCards();
+        updateNoteNav();
+        updateDiffNav();
+      } finally {
+        slot.style.visibility = previousVisibility;
+      }
+      return {
+        height: height,
+        width: prepared.width,
+        naturalHeight: prepared.naturalHeight
+      };
+    });
+  }
+
+  function dehydrateDeferredOutput(descriptor, reservedHeight) {
+    const slot = deferredOutputSlot(descriptor && descriptor.id);
+    if (!slot) return null;
+    discardDeferredOutputPreparation(descriptor && descriptor.id);
+    const height = Math.max(1, Number(reservedHeight) || slot.getBoundingClientRect().height || Number(descriptor.height) || 240);
+    setDeferredNotebookOutput(descriptor, null);
+    slot.replaceChildren();
+    const placeholder = document.createElement("div");
+    placeholder.className = "deferred-output-placeholder";
+    const spinner = document.createElement("span");
+    spinner.className = "deferred-output-spinner";
+    spinner.setAttribute("aria-hidden", "true");
+    const label = document.createElement("span");
+    label.textContent = "Output loads when it is near the viewport";
+    placeholder.appendChild(spinner);
+    placeholder.appendChild(label);
+    slot.appendChild(placeholder);
+    slot.style.height = height + "px";
+    slot.style.overflow = "hidden";
+    slot.dataset.deferredOutputState = "placeholder";
+    return { height: height };
+  }
+
+  wireMarkdownDiffToggles();
   applyClientHighlights();
-  window.addEventListener("resize", function () { placeBetweenCellMarkers(); layoutNoteCards(); syncTallOutputs(); });
-  window.addEventListener("load", syncTallOutputs);
-  if (document.fonts && document.fonts.ready) document.fonts.ready.then(function () { syncTallOutputs(); });
+  observeNoteGeometry();
+  scrollToInitialCell();
+  readinessFrame(function () {
+    scrollToInitialCell();
+    startInitialViewReadiness();
+  });
+  startDocumentCompletion();
+  window.addEventListener("resize", refreshNoteGeometry);
+  window.addEventListener("load", refreshNoteGeometry);
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(refreshNoteGeometry);
   wireNoteNav();
 
   state.downloadNotesJson = downloadNotesJson;
   state.downloadIpynb = downloadIpynb;
   state.downloadAsHtml = downloadAsHtml;
   state.applyClientHighlights = applyClientHighlights;
+  state.applyDiffFilterPatterns = applyDiffFilterPatterns;
   state.updateNoteNav = updateNoteNav;
   state.updateDiffNav = updateDiffNav;
+  state.replaceNotebookWindow = replaceNotebookWindow;
+  state.measureDeferredOutput = measureDeferredOutput;
+  state.hydrateDeferredOutput = hydrateDeferredOutput;
+  state.dehydrateDeferredOutput = dehydrateDeferredOutput;
   // Test/verify hooks for math-aware selection mapping
   state.__test = {
     collectDomProjection: collectDomProjection,
     selectionOffsetsInProjection: selectionOffsetsInProjection,
     mapSelectionToSource: mapSelectionToSource,
+    selectionAnchorInStudentSource: selectionAnchorInStudentSource,
+    studentSourceForCell: studentSourceForCell,
     mapProjSliceToSource: mapProjSliceToSource,
     selectionIntersectsMath: selectionIntersectsMath,
     wrapTexMathSpans: wrapTexMathSpans,
@@ -5009,6 +6800,11 @@ async function makeHtmlSelfContained(html) {
     countNonOverlappingBefore: countNonOverlappingBefore,
     findNth: findNth,
     highlightBg: highlightBg,
-    noteOpacity: noteOpacity
+    noteOpacity: noteOpacity,
+    autoColorDistance: autoColorDistance,
+    autoColorDescriptor: autoColorDescriptor,
+    autoColorConflictWeight: autoColorConflictWeight,
+    recolorAutoNotes: recolorAutoNotes,
+    autoColorPalette: AUTO_COLOR_PALETTE.slice()
   };
 });

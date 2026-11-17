@@ -42,12 +42,13 @@
   }
   .load-row {
     display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 0.85rem;
-    align-items: stretch;
+    grid-template-columns: minmax(0, 1fr) 2.25rem minmax(0, 1fr);
+    gap: 0.55rem;
+    align-items: center;
   }
   @media (max-width: 560px) {
     .load-row { grid-template-columns: 1fr; }
+    .swap-notebooks { transform: rotate(90deg); }
   }
   .drop-zone {
     display: flex;
@@ -174,6 +175,23 @@
     font-size: 0.95rem;
     font-weight: 600;
   }
+  .setting-row + .setting-row { margin-top: 0.75rem; }
+  .setting-number {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    color: var(--muted);
+    font-size: 0.85rem;
+  }
+  .setting-number input {
+    width: 5rem;
+    padding: 0.35rem 0.45rem;
+    border: 1px solid var(--line);
+    border-radius: 0.3rem;
+    background: #fff;
+    color: var(--ink);
+    font: inherit;
+  }
   .switch {
     position: relative;
     display: inline-block;
@@ -247,6 +265,30 @@
     width: 1.15rem;
     height: 1.15rem;
     display: block;
+  }
+  button.swap-notebooks {
+    width: 2.25rem;
+    height: 2.25rem;
+    display: inline-grid;
+    place-items: center;
+    justify-self: center;
+    padding: 0;
+    border-color: transparent;
+    background: transparent;
+    color: var(--muted);
+  }
+  button.swap-notebooks:hover:not(:disabled) {
+    color: var(--accent);
+    background: #f3f0e8;
+  }
+  button.swap-notebooks svg {
+    width: 1.25rem;
+    height: 1.25rem;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
   }
   code {
     font-family: ui-monospace, Menlo, Consolas, monospace;
@@ -346,6 +388,11 @@
           <span class="dz-file" id="base-label"></span>
           <input type="file" id="file-base" accept=".ipynb,application/json,application/x-ipynb+json">
         </div>
+        <button type="button" class="swap-notebooks" id="btn-swap-notebooks" title="Swap base and head" aria-label="Swap base and head" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M5 8h13m0 0-3-3m3 3-3 3M19 16H6m0 0 3-3m-3 3 3 3"></path>
+          </svg>
+        </button>
         <div class="drop-zone head" id="drop-head" data-kind="head">
           <span class="dz-title">Head (new)</span>
           <span class="dz-hint"><code>.ipynb</code></span>
@@ -375,7 +422,6 @@
       </div>
       <div class="row">
         <button type="button" class="primary" id="btn-open" disabled>Open notebook</button>
-        <button type="button" id="btn-swap" hidden disabled>Swap base and head</button>
         <button type="button" id="btn-download" disabled>Download as HTML</button>
         <button type="button" id="btn-clear-notes" disabled>Clear loaded notes</button>
       </div>
@@ -389,10 +435,10 @@
     <h2 id="regex-dialog-title">Diff filters</h2>
     <div class="diff-options">
       <label for="ignore-deletions">Hide deleted lines or inline removals matching these regular expressions</label>
-      <textarea id="ignore-deletions" spellcheck="false" aria-describedby="ignore-deletions-hint">^[^A-Za-zА-Яа-яЁё0-9]*$</textarea>
+      <textarea id="ignore-deletions" spellcheck="false" aria-describedby="ignore-deletions-hint">^[^A-Za-zА-Яа-яЁё0-9#]*$</textarea>
       <div class="option-hint" id="ignore-deletions-hint">
         One JavaScript regular expression per line. The default hides any removed
-        text that contains no Latin/Cyrillic letter and no digit.
+        text that contains no Latin/Cyrillic letter, digit, or # symbol.
       </div>
       <label for="ignore-additions">Hide added lines or inline additions matching these regular expressions</label>
       <textarea id="ignore-additions" spellcheck="false" aria-describedby="ignore-additions-hint">^\s*$</textarea>
@@ -415,19 +461,48 @@
         <span class="switch-track"></span>
       </span>
     </div>
+    <div class="setting-row">
+      <label for="note-focus-highlighting">Highlight notes on hover and click</label>
+      <span class="switch">
+        <input type="checkbox" id="note-focus-highlighting" role="switch">
+        <span class="switch-track"></span>
+      </span>
+    </div>
+    <div class="setting-row">
+      <label for="auto-color-notes">Auto-color notes</label>
+      <span class="switch">
+        <input type="checkbox" id="auto-color-notes" role="switch">
+        <span class="switch-track"></span>
+      </span>
+    </div>
+    <div class="setting-row">
+      <label for="note-column-spacing">Note-column spacing</label>
+      <span class="setting-number">
+        <input type="number" id="note-column-spacing" min="0.5" max="8" step="0.125" value="5.125" inputmode="decimal">
+        <span>rem</span>
+      </span>
+    </div>
+    <div class="setting-row">
+      <label for="connector-thickness">Connector / range-line thickness</label>
+      <span class="setting-number">
+        <input type="number" id="connector-thickness" min="0.0625" max="0.5" step="0.015625" value="0.140625" inputmode="decimal">
+        <span>rem</span>
+      </span>
+    </div>
     <div class="row">
       <button type="button" class="primary" id="btn-settings-close">Close</button>
     </div>
   </dialog>
   <script src="./html-sanitize.js?v=jupyter-md-1"></script>
-  <script src="./notebook-styles.js?v=tall-outputs-1"></script>
-  <script src="./notebook-viewer.js?v=math-notes-1"></script>
-  <script src="./notebook-diff-mode.js?v=viewer-split-1"></script>
+  <script src="./notebook-styles.js?v=standalone-diff-regex-css-1"></script>
+  <script src="./notebook-viewer.js?v=standalone-diff-regex-1"></script>
+  <script src="./notebook-diff-mode.js?v=standalone-diff-regex-1"></script>
   <script src="./marked.umd.js?v=marked-17.0.6"></script>
   <script src="./marked-bundle.js?v=marked-17.0.6"></script>
+  <script src="./jsdiff.min.js?v=jsdiff-9.0.0"></script>
   <script src="./jupyter-remove-math.js?v=jupyter-removemath-1"></script>
-  <script src="./ipynb-to-html.js?v=markdown-diff-1"></script>
-  <script src="./notebook-diff.js?v=markdown-diff-1"></script>
+  <script src="./ipynb-to-html.js?v=standalone-diff-regex-1"></script>
+  <script src="./notebook-diff.js?v=standalone-diff-regex-1"></script>
   <script>
 (function () {
   var baseInput = document.getElementById("file-base");
@@ -440,8 +515,8 @@
   var baseLabel = document.getElementById("base-label");
   var headLabel = document.getElementById("head-label");
   var pairLabel = document.getElementById("pair-label");
+  var btnSwapNotebooks = document.getElementById("btn-swap-notebooks");
   var btnOpen = document.getElementById("btn-open");
-  var btnSwap = document.getElementById("btn-swap");
   var btnDownload = document.getElementById("btn-download");
   var btnClearNotes = document.getElementById("btn-clear-notes");
   var statusEl = document.getElementById("status");
@@ -465,6 +540,22 @@
   var sameMode = !query.has("diff");
   var readonlyNotes = query.has("readonly-notes");
   var hideTallOutputs = query.get("hide-tall") !== "0";
+  var noteFocusHighlighting = query.get("note-focus") === "1";
+  var autoColorNotes = query.get("auto-color") === "1";
+  function normalizeNotesHorizontalGap(value) {
+    if (value == null || value === "") return 5.125;
+    var parsed = Number(value);
+    if (!Number.isFinite(parsed)) return 5.125;
+    return Math.max(0.5, Math.min(8, Math.round(parsed * 8) / 8));
+  }
+  function normalizeNoteConnectorThickness(value) {
+    if (value == null || value === "") return 0.140625;
+    var parsed = Number(value);
+    if (!Number.isFinite(parsed)) return 0.140625;
+    return Math.max(0.0625, Math.min(0.5, Math.round(parsed * 64) / 64));
+  }
+  var notesHorizontalGap = normalizeNotesHorizontalGap(query.get("note-gap"));
+  var noteConnectorThickness = normalizeNoteConnectorThickness(query.get("connector-thickness"));
 
   var baseNb = null;
   var headNb = null;
@@ -473,10 +564,12 @@
   var headName = "";
   var pendingNotes = null;
   var pendingNotesLabel = "";
-  var baseNotes = null;
-  var baseNotesLabel = "";
+  var pendingNotesSourceNotebook = null;
   var lastHtml = null;
   var lastName = "notebook-diff.html";
+  var renderedHeadNotebook = null;
+  var activeDiffBuild = null;
+  var diffBuildGeneration = 0;
   var appliedIgnorePatterns = ignoreDeletions.value;
   var appliedIgnoreAdditionPatterns = ignoreAdditions.value;
 
@@ -492,6 +585,10 @@
     else if (!sameMode) parts.push("diff");
     if (readonlyNotes) parts.push("readonly-notes");
     if (!hideTallOutputs) parts.push("hide-tall=0");
+    if (noteFocusHighlighting) parts.push("note-focus=1");
+    if (autoColorNotes) parts.push("auto-color=1");
+    if (notesHorizontalGap !== 5.125) parts.push("note-gap=" + encodeURIComponent(String(notesHorizontalGap)));
+    if (noteConnectorThickness !== 0.140625) parts.push("connector-thickness=" + encodeURIComponent(String(noteConnectorThickness)));
     var next = window.location.pathname +
       (parts.length ? "?" + parts.join("&") : "") +
       window.location.hash;
@@ -512,8 +609,6 @@
 
   function applyChrome() {
     panel.classList.toggle("mode-same", !!sameMode);
-    btnSwap.hidden = sameMode;
-    btnSwap.disabled = !(baseNb && headNb);
     if (sameMode) {
       loadRow.hidden = true;
       dropSame.hidden = false;
@@ -571,7 +666,7 @@
       headName = "";
       sameLabel.textContent = "";
     }
-    lastHtml = null;
+    invalidateDiffBuild();
     applyChrome();
     showPrepared(!!nb);
   }
@@ -592,7 +687,7 @@
     sameMode = false;
     if (baseName) baseLabel.textContent = baseName;
     if (headName) headLabel.textContent = headName;
-    lastHtml = null;
+    invalidateDiffBuild();
     applyChrome();
     showPrepared(!!(baseNb && headNb));
   }
@@ -602,28 +697,134 @@
     readonlyNotes = locked;
     setNotesButtons();
     syncUrl();
-    lastHtml = null;
+    invalidateDiffBuild();
     if (baseNb && headNb) updateActions();
   }
 
   applyChrome();
 
+  function cancelDiffBuild() {
+    diffBuildGeneration++;
+    if (activeDiffBuild && activeDiffBuild.worker) activeDiffBuild.worker.terminate();
+    activeDiffBuild = null;
+  }
+
+  function invalidateDiffBuild() {
+    cancelDiffBuild();
+    lastHtml = null;
+  }
+
+  function diffPatternList(input) {
+    return String(input.value || "")
+      .split(/\r?\n/)
+      .filter(function (line) { return line.trim() !== ""; });
+  }
+
+  function finishDiffBuild(job, result) {
+    if (!activeDiffBuild || activeDiffBuild.id !== job.id) return;
+    job.worker.terminate();
+    activeDiffBuild = null;
+    if (result.error) {
+      if (result.workerUnavailable) {
+        buildDiffOnPage();
+        return;
+      }
+      btnOpen.disabled = false;
+      btnDownload.disabled = true;
+      setStatus("Could not build the page: " + result.error, true);
+      return;
+    }
+    lastHtml = result.html;
+    lastName = result.lastName;
+    pendingNotes = result.notes;
+    pendingNotesSourceNotebook = job.headNb;
+    updateNotesChip();
+    btnOpen.disabled = false;
+    btnDownload.disabled = false;
+    setStatus("");
+    if (pairMode && diffWorkspace.hidden) showDiff(lastHtml, true);
+    else if (!diffWorkspace.hidden) showDiff(lastHtml, false);
+  }
+
+  function buildDiffOnPage() {
+    var fallbackHtml = maybeConvert(false);
+    btnOpen.disabled = !fallbackHtml;
+    btnDownload.disabled = !fallbackHtml;
+    if (fallbackHtml && pairMode && diffWorkspace.hidden) showDiff(fallbackHtml, true);
+    else if (fallbackHtml && !diffWorkspace.hidden) showDiff(fallbackHtml, false);
+    return fallbackHtml;
+  }
+
+  function startDiffBuild() {
+    if (sameMode || !baseNb || !headNb || activeDiffBuild) return;
+    if (window.location.protocol === "file:") {
+      buildDiffOnPage();
+      return;
+    }
+    var worker;
+    try {
+      worker = new Worker("./notebook-diff-worker.js?v=formula-connector-1");
+    } catch (error) {
+      buildDiffOnPage();
+      return;
+    }
+    var job = {
+      id: ++diffBuildGeneration,
+      worker: worker,
+      headNb: headNb,
+    };
+    activeDiffBuild = job;
+    btnOpen.disabled = true;
+    btnDownload.disabled = true;
+    if (!statusEl.textContent) setStatus("Building diff…");
+    worker.onmessage = function (event) {
+      finishDiffBuild(job, event.data || { error: "The background worker returned no result." });
+    };
+    worker.onerror = function (event) {
+      finishDiffBuild(job, {
+        error: event.message || "The background worker failed.",
+        workerUnavailable: true,
+      });
+    };
+    worker.postMessage({
+      id: job.id,
+      baseNb: baseNb,
+      headNb: headNb,
+      baseName: baseName,
+      headName: headName,
+      notes: pendingNotes != null ? pendingNotes : [],
+      notesSourceNotebook: pendingNotesSourceNotebook,
+      ignoreDeletionPatterns: diffPatternList(ignoreDeletions),
+      ignoreAdditionPatterns: diffPatternList(ignoreAdditions),
+      readonlyNotes: readonlyNotes,
+      hideTallOutputs: hideTallOutputs,
+      notesHorizontalGap: notesHorizontalGap,
+      noteConnectorThickness: noteConnectorThickness,
+      noteFocusHighlighting: noteFocusHighlighting,
+      autoColorNotes: autoColorNotes,
+    });
+  }
+
   function updateActions() {
     var ready = !!(baseNb && headNb);
-    btnSwap.disabled = !ready;
-    btnOpen.disabled = !ready;
+    btnOpen.disabled = !ready || (!sameMode && !lastHtml);
+    btnSwapNotebooks.disabled = !ready;
     btnDownload.disabled = !ready || !lastHtml;
-    if (ready && !lastHtml) maybeConvert(false);
+    if (ready && !lastHtml) {
+      if (sameMode) maybeConvert(false);
+      else startDiffBuild();
+    }
     if (ready && pairMode && diffWorkspace.hidden && lastHtml) {
       showDiff(lastHtml, true);
     } else if (ready && !diffWorkspace.hidden && lastHtml) {
-      diffFrame.srcdoc = lastHtml;
+      showDiff(lastHtml, false);
     }
   }
 
   function showDiff(html, shouldScroll) {
     if (!html) return;
     diffFrame.srcdoc = html;
+    renderedHeadNotebook = headNb;
     diffWorkspace.hidden = false;
     if (shouldScroll) {
       diffWorkspace.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -642,8 +843,6 @@
         var nb = IpynbToHtml.loadNotebookJson(String(reader.result || ""));
         if (side === "base") {
           baseNb = nb;
-          baseNotes = null;
-          baseNotesLabel = "";
           baseName = file.name;
           baseLabel.textContent = file.name;
         } else {
@@ -651,7 +850,7 @@
           headName = file.name;
           headLabel.textContent = file.name;
         }
-        lastHtml = null;
+        invalidateDiffBuild();
         setStatus("");
         updateActions();
       } catch (e) {
@@ -669,11 +868,69 @@
     }
     baseNb = null;
     headNb = null;
-    lastHtml = null;
+    invalidateDiffBuild();
     diffWorkspace.hidden = true;
     pairLabel.textContent = notebooks[0].name + " → " + notebooks[1].name;
     loadNotebook(notebooks[0], "base");
     loadNotebook(notebooks[1], "head");
+  }
+
+  function currentNotesForSwap() {
+    var notes = pendingNotes;
+    var sourceNotebook = pendingNotesSourceNotebook || headNb;
+    if (!diffWorkspace.hidden && renderedHeadNotebook) {
+      try {
+        var frameState = diffFrame.contentWindow && diffFrame.contentWindow.__IPYNB_TO_HTML__;
+        if (frameState && Array.isArray(frameState.notes)) {
+          notes = frameState.notes;
+          sourceNotebook = renderedHeadNotebook;
+        }
+      } catch (e) {}
+    }
+    return { notes: notes, sourceNotebook: sourceNotebook };
+  }
+
+  function deferUntilPaint(callback) {
+    window.requestAnimationFrame(function () {
+      window.setTimeout(callback, 0);
+    });
+  }
+
+  function swapBaseAndHead() {
+    if (!baseNb || !headNb) return;
+    cancelDiffBuild();
+    var rebuildGeneration = diffBuildGeneration;
+    var previousBase = baseNb;
+    var previousBaseName = baseName;
+    var previousHead = headNb;
+    var previousHeadName = headName;
+    var noteSnapshot = currentNotesForSwap();
+
+    baseNb = previousHead;
+    baseName = previousHeadName;
+    headNb = previousBase;
+    headName = previousBaseName;
+    baseLabel.textContent = baseName;
+    headLabel.textContent = headName;
+    pairLabel.textContent = baseName + " → " + headName;
+    baseInput.value = "";
+    headInput.value = "";
+    pairInput.value = "";
+    lastHtml = null;
+    btnSwapNotebooks.disabled = false;
+    btnOpen.disabled = true;
+    btnDownload.disabled = true;
+    setStatus("Rebuilding diff…");
+
+    deferUntilPaint(function () {
+      if (rebuildGeneration !== diffBuildGeneration) return;
+      pendingNotes = noteSnapshot.notes == null
+        ? null
+        : JSON.parse(JSON.stringify(noteSnapshot.notes));
+      pendingNotesSourceNotebook = noteSnapshot.sourceNotebook || previousHead;
+      updateNotesChip();
+      updateActions();
+    });
   }
 
   function maybeConvert(force) {
@@ -682,6 +939,15 @@
     if (!force && lastHtml) return lastHtml;
     try {
       var notes = pendingNotes != null ? pendingNotes : [];
+      if (!sameMode && pendingNotesSourceNotebook) {
+        notes = NotebookDiff.remapNotesBetweenNotebooks(
+          notes,
+          pendingNotesSourceNotebook,
+          headNb
+        );
+        pendingNotes = notes;
+        pendingNotesSourceNotebook = headNb;
+      }
       var baseStem = (baseName || "base").replace(/\.ipynb$/i, "");
       var headStem = (headName || "head").replace(/\.ipynb$/i, "");
       if (sameMode) {
@@ -693,7 +959,11 @@
           noteStorageKey: headName || "notebook.ipynb",
           notes: notes,
           allowNotes: !readonlyNotes,
-          hideTallOutputs: hideTallOutputs
+          hideTallOutputs: hideTallOutputs,
+          notesHorizontalGap: notesHorizontalGap,
+          noteConnectorThickness: noteConnectorThickness,
+          noteFocusHighlighting: noteFocusHighlighting,
+          autoColorNotes: autoColorNotes
         });
         lastName = headStem + ".html";
       } else {
@@ -727,7 +997,13 @@
           notes: notes,
           allowNotes: !readonlyNotes,
           hideTallOutputs: hideTallOutputs,
-          diffInitialMode: "filtered"
+          notesHorizontalGap: notesHorizontalGap,
+          noteConnectorThickness: noteConnectorThickness,
+          noteFocusHighlighting: noteFocusHighlighting,
+          autoColorNotes: autoColorNotes,
+          diffInitialMode: "filtered",
+          diffIgnoreDeletionPatterns: ignoreDeletionPatterns,
+          diffIgnoreAdditionPatterns: ignoreAdditionPatterns
         });
         lastName = baseStem + "__diff__" + headStem + ".html";
       }
@@ -770,8 +1046,9 @@
         var data = JSON.parse(String(reader.result || ""));
         pendingNotes = IpynbToHtml.parseNotesList(coerceNotesArray(data), file.name || "notes");
         pendingNotesLabel = file.name;
+        pendingNotesSourceNotebook = null;
         updateNotesChip();
-        lastHtml = null;
+        invalidateDiffBuild();
         setStatus("");
         updateActions();
       } catch (e) {
@@ -799,7 +1076,7 @@
         headName = file.name;
         sameLabel.textContent = file.name;
         savedDiff = null;
-        lastHtml = null;
+        invalidateDiffBuild();
         setStatus("");
         updateActions();
       } catch (e) {
@@ -933,21 +1210,23 @@
   btnClearNotes.addEventListener("click", function () {
     pendingNotes = null;
     pendingNotesLabel = "";
+    pendingNotesSourceNotebook = null;
     notesInput.value = "";
     updateNotesChip();
-    lastHtml = null;
+    invalidateDiffBuild();
     setStatus("");
     updateActions();
   });
+  btnSwapNotebooks.addEventListener("click", swapBaseAndHead);
   function applyRegexOptions() {
     appliedIgnorePatterns = ignoreDeletions.value;
     appliedIgnoreAdditionPatterns = ignoreAdditions.value;
-    lastHtml = null;
+    invalidateDiffBuild();
     btnDownload.disabled = true;
     if (regexDialog.open) regexDialog.close();
     if (!baseNb || !headNb) return;
-    var html = maybeConvert(false);
-    if (html && !diffWorkspace.hidden) diffFrame.srcdoc = html;
+    setStatus("Rebuilding diff…");
+    updateActions();
   }
 
   function openRegexDialog() {
@@ -972,10 +1251,18 @@
     ignoreDeletions.value = appliedIgnorePatterns;
   });
   btnDownload.addEventListener("click", async function () {
-    var html = maybeConvert(true);
+    var html = lastHtml || (sameMode ? maybeConvert(false) : null);
     if (!html) return;
     btnDownload.disabled = true;
     try {
+      try {
+        var liveMode = diffFrame.contentDocument && diffFrame.contentDocument.body &&
+          diffFrame.contentDocument.body.getAttribute("data-diff-mode");
+        if (/^(full|filtered|additions|off)$/.test(liveMode || "")) {
+          html = html.replace(/"diffInitialMode":"(?:full|filtered|additions|off)","diffExportMode":null/,
+            '"diffInitialMode":' + JSON.stringify(liveMode) + ',"diffExportMode":' + JSON.stringify(liveMode));
+        }
+      } catch (modeError) { /* use the generated page's initial mode */ }
       html = await IpynbToHtml.makeHtmlSelfContained(html);
       var blob = new Blob([html], { type: "text/html;charset=utf-8" });
       var url = URL.createObjectURL(blob);
@@ -995,39 +1282,9 @@
   });
 
   btnOpen.addEventListener("click", function () {
-    var html = maybeConvert(true);
+    var html = lastHtml || (sameMode ? maybeConvert(false) : null);
     if (!html) return;
     showDiff(html, true);
-  });
-  btnSwap.addEventListener("click", function () {
-    if (sameMode || !baseNb || !headNb) return;
-    // Keep review notes with their notebook when reversing the comparison.
-    var frameState = !diffWorkspace.hidden && diffFrame.contentWindow.__IPYNB_TO_HTML__;
-    if (frameState && frameState.exportSourceName === headName) {
-      pendingNotes = JSON.parse(JSON.stringify(frameState.notes || []));
-    }
-    var previousBase = baseNb;
-    var previousBaseName = baseName;
-    var previousBaseNotes = baseNotes;
-    var previousBaseNotesLabel = baseNotesLabel;
-    baseNb = headNb;
-    baseName = headName;
-    baseNotes = pendingNotes;
-    baseNotesLabel = pendingNotesLabel;
-    headNb = previousBase;
-    headName = previousBaseName;
-    pendingNotes = previousBaseNotes;
-    pendingNotesLabel = previousBaseNotesLabel;
-    baseLabel.textContent = baseName;
-    headLabel.textContent = headName;
-    pairLabel.textContent = baseName + " → " + headName;
-    baseInput.value = "";
-    headInput.value = "";
-    pairInput.value = "";
-    notesInput.value = "";
-    updateNotesChip();
-    lastHtml = null;
-    updateActions();
   });
   document.getElementById("notes-allow").addEventListener("click", function () {
     selectNotes(false);
@@ -1040,24 +1297,74 @@
 
   var settingsDialog = document.getElementById("settings-dialog");
   var hideTallOutputsInput = document.getElementById("hide-tall-outputs");
+  var noteFocusHighlightingInput = document.getElementById("note-focus-highlighting");
+  var autoColorNotesInput = document.getElementById("auto-color-notes");
+  var noteColumnSpacingInput = document.getElementById("note-column-spacing");
+  var connectorThicknessInput = document.getElementById("connector-thickness");
   var btnSettings = document.getElementById("btn-settings");
   var btnSettingsClose = document.getElementById("btn-settings-close");
   hideTallOutputsInput.checked = hideTallOutputs;
+  noteFocusHighlightingInput.checked = noteFocusHighlighting;
+  autoColorNotesInput.checked = autoColorNotes;
+  noteColumnSpacingInput.value = String(notesHorizontalGap);
+  connectorThicknessInput.value = String(noteConnectorThickness);
   function applyHideTallOutputs() {
     var next = !!hideTallOutputsInput.checked;
     if (hideTallOutputs === next) return;
     hideTallOutputs = next;
     syncUrl();
-    lastHtml = null;
+    invalidateDiffBuild();
+    if (baseNb && headNb) updateActions();
+  }
+  function applyNoteFocusHighlighting() {
+    var next = !!noteFocusHighlightingInput.checked;
+    if (noteFocusHighlighting === next) return;
+    noteFocusHighlighting = next;
+    syncUrl();
+    invalidateDiffBuild();
+    if (baseNb && headNb) updateActions();
+  }
+  function applyAutoColorNotes() {
+    var next = !!autoColorNotesInput.checked;
+    if (autoColorNotes === next) return;
+    autoColorNotes = next;
+    syncUrl();
+    invalidateDiffBuild();
+    if (baseNb && headNb) updateActions();
+  }
+  function applyNoteColumnSpacing() {
+    var next = normalizeNotesHorizontalGap(noteColumnSpacingInput.value);
+    noteColumnSpacingInput.value = String(next);
+    if (notesHorizontalGap === next) return;
+    notesHorizontalGap = next;
+    syncUrl();
+    invalidateDiffBuild();
+    if (baseNb && headNb) updateActions();
+  }
+  function applyConnectorThickness() {
+    var next = normalizeNoteConnectorThickness(connectorThicknessInput.value);
+    connectorThicknessInput.value = String(next);
+    if (noteConnectorThickness === next) return;
+    noteConnectorThickness = next;
+    syncUrl();
+    invalidateDiffBuild();
     if (baseNb && headNb) updateActions();
   }
   btnSettings.addEventListener("click", function () {
     hideTallOutputsInput.checked = hideTallOutputs;
+    noteFocusHighlightingInput.checked = noteFocusHighlighting;
+    autoColorNotesInput.checked = autoColorNotes;
+    noteColumnSpacingInput.value = String(notesHorizontalGap);
+    connectorThicknessInput.value = String(noteConnectorThickness);
     if (typeof settingsDialog.showModal === "function") settingsDialog.showModal();
     else settingsDialog.setAttribute("open", "");
     hideTallOutputsInput.focus();
   });
   hideTallOutputsInput.addEventListener("change", applyHideTallOutputs);
+  noteFocusHighlightingInput.addEventListener("change", applyNoteFocusHighlighting);
+  autoColorNotesInput.addEventListener("change", applyAutoColorNotes);
+  noteColumnSpacingInput.addEventListener("change", applyNoteColumnSpacing);
+  connectorThicknessInput.addEventListener("change", applyConnectorThickness);
   btnSettingsClose.addEventListener("click", function () {
     settingsDialog.close();
   });

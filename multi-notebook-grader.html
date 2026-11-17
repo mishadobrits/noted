@@ -59,10 +59,77 @@
   .file-box.tasks-file { grid-column: 1 / -1; }
   .file-box strong { display: block; margin-bottom: 0.4rem; }
   .file-box input { width: 100%; }
-  .selected-files { margin: 0.5rem 0 0; padding: 0; list-style: none; }
-  .selected-files li { display: flex; align-items: center; gap: 0.5rem; margin-top: 0.3rem; }
-  .selected-files span { overflow-wrap: anywhere; flex: 1; min-width: 0; }
-  .selected-files button { padding: 0.15rem 0.4rem; }
+  .file-picker-input {
+    position: absolute;
+    width: 1px!important;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+  .file-picker-button {
+    display: inline-flex;
+    align-items: center;
+    min-height: 2.2rem;
+    padding: 0.45rem 0.7rem;
+    border: 1px solid var(--line);
+    border-radius: 0.45rem;
+    background: #fff;
+    color: var(--ink);
+    cursor: pointer;
+    font-weight: 600;
+  }
+  .file-picker-button:hover { border-color: var(--accent); background: #f6faff; }
+  .file-picker-input:focus-visible + .file-picker-button { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .file-picker-help { display: block; margin-top: 0.45rem; color: var(--muted); font-size: 0.86rem; }
+  .file-list { display: grid; gap: 0.4rem; margin-top: 0.65rem; }
+  .file-list:empty { display: none; }
+  .file-list-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.55rem;
+    min-height: 2.45rem;
+    padding: 0.35rem 0.4rem 0.35rem 0.6rem;
+    border: 1px solid var(--line);
+    border-radius: 0.45rem;
+    background: #f8fafc;
+  }
+  .file-list-row.reorderable { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .file-list-row.dragging { opacity: 0.42; }
+  .file-list-row.drop-before { box-shadow: 0 -3px 0 var(--accent); }
+  .file-list-row.drop-after { box-shadow: 0 3px 0 var(--accent); }
+  .file-list-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file-drag-handle {
+    width: 2rem;
+    height: 2rem;
+    display: inline-grid;
+    place-items: center;
+    padding: 0;
+    border-color: transparent;
+    background: transparent;
+    color: #687582;
+    cursor: grab;
+  }
+  .file-drag-handle:hover { border-color: var(--line); color: var(--accent); background: #fff; }
+  .file-drag-handle:active { cursor: grabbing; }
+  .file-drag-handle svg { width: 1rem; height: 1rem; fill: currentColor; }
+  .file-list-actions { display: flex; gap: 0.25rem; }
+  .file-list-actions button {
+    width: 2rem;
+    height: 2rem;
+    display: inline-grid;
+    place-items: center;
+    padding: 0;
+    border-radius: 0.4rem;
+  }
+  .file-list-actions button:disabled { opacity: 0.28; }
+  .file-remove { color: #b3261e; border-color: #e6b8b4; }
+  .file-remove:hover:not(:disabled) { color: #8f1711; border-color: #c84c44; background: #fff1f0; }
+  .file-remove svg { width: 1rem; height: 1rem; fill: currentColor; }
   .loader-actions { display: flex; flex-wrap: wrap; gap: 0.65rem; margin-top: 1rem; }
   .status { min-height: 1.35em; margin-top: 0.8rem; color: var(--muted); }
   .status.error { color: #9c2f2f; }
@@ -127,6 +194,8 @@
   .column-head .spacer { flex: 1; }
   .grade-chip { color: var(--muted); white-space: nowrap; }
   .grade-chip.graded { color: var(--success); font-weight: 700; }
+  .notebook-host { min-height: 0; height: 100%; }
+  .notebook-placeholder { height: 100%; display: grid; place-items: center; padding: 1rem; color: var(--muted); text-align: center; background: #f6f7f9; }
   iframe { width: 100%; height: 100%; border: 0; background: #f6f7f9; }
   dialog {
     width: min(31rem, calc(100vw - 2rem));
@@ -141,6 +210,19 @@
   .grade-context { color: var(--muted); margin-bottom: 1rem; }
   .grade-form label { display: block; margin: 0.7rem 0; color: var(--muted); }
   .grade-form input, .grade-form select { display: block; width: 100%; margin-top: 0.3rem; padding: 0.6rem; border: 1px solid var(--line); border-radius: 0.45rem; color: var(--ink); background:#fff; }
+  .grade-form input:disabled { background: #eef0f2; color: #59636e; }
+  .grade-auto-message { margin: 0.7rem 0; padding: 0.65rem 0.75rem; border-left: 4px solid #8b939b; background: #eef0f2; color: #4e5964; }
+  .grade-auto-message[hidden] { display: none; }
+  .grade-notes { margin-top: 1rem; padding-top: 0.9rem; border-top: 1px solid var(--line); }
+  .grade-notes h3 { margin: 0 0 0.65rem; font-size: 1rem; }
+  .grade-notes-empty { margin: 0; color: var(--muted); }
+  .grade-notes-list { display: grid; gap: 0.65rem; max-height: 15rem; overflow: auto; }
+  .grade-note { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 0.65rem; }
+  .grade-note-content { min-width: 0; padding: 0.55rem 0.65rem; border-left: 4px solid var(--note-color, #ffe566); background: #f8f9fa; }
+  .grade-note-content .note-card-header { margin-bottom: 0.3rem; font-weight: 700; }
+  .grade-note-content .note-card-body > :first-child { margin-top: 0; }
+  .grade-note-content .note-card-body > :last-child { margin-bottom: 0; }
+  .grade-note button { white-space: nowrap; }
   .dialog-actions { display: flex; justify-content: flex-end; gap: 0.55rem; margin-top: 1rem; }
   .toast {
     position: fixed;
@@ -155,6 +237,38 @@
     box-shadow: 0 7px 24px rgba(0,0,0,0.2);
   }
   .toast[hidden] { display: none; }
+  .navigation-status {
+    position: fixed;
+    top: 1rem;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 30;
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    max-width: min(32rem, calc(100vw - 2rem));
+    padding: 0.65rem 0.9rem;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 0.65rem;
+    background: rgba(23, 32, 42, 0.94);
+    color: white;
+    box-shadow: 0 10px 32px rgba(0, 0, 0, 0.24);
+    pointer-events: none;
+  }
+  .navigation-status[hidden] { display: none; }
+  .navigation-status-dot {
+    width: 0.6rem;
+    height: 0.6rem;
+    flex: 0 0 auto;
+    border-radius: 50%;
+    background: #7ec8ff;
+    animation: navigation-status-pulse 0.9s ease-in-out infinite alternate;
+  }
+  .navigation-status-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @keyframes navigation-status-pulse {
+    from { opacity: 0.4; transform: scale(0.8); }
+    to { opacity: 1; transform: scale(1); }
+  }
   @media (max-width: 760px) {
     .file-grid { grid-template-columns: 1fr; }
   }
@@ -166,30 +280,34 @@
       <h1>Multi-notebook grading showcase</h1>
       <p class="lede">
         Compare several submissions with one base homework notebook. The selected submission drives
-        synchronized scrolling; Enter grades the task containing the currently focused cell.
+        synchronized scrolling; Enter grades the task containing the currently focused cell. Only a
+        complete notebook layout stays mounted so scrolling remains stable from first cell to last;
+        large outputs are filled in around the viewport in the background.
       </p>
       <div class="file-grid">
         <label class="file-box">
           <strong>Base homework</strong>
           <input type="file" id="base-file">
         </label>
-        <label class="file-box">
+        <div class="file-box">
           <strong>Student submissions</strong>
-          <input type="file" id="student-files" multiple>
-          <span>Choose files again to add more submissions.</span>
-          <ul class="selected-files" id="selected-student-files" aria-live="polite"></ul>
-        </label>
+          <input class="file-picker-input" type="file" id="student-files" multiple>
+          <label class="file-picker-button" for="student-files">Add student notebooks</label>
+          <span class="file-picker-help">Choose files again to add more. Drag the three-line handle to change grading order.</span>
+          <div class="file-list" id="student-file-list" aria-live="polite"></div>
+        </div>
         <label class="file-box tasks-file">
           <strong>Task ranges JSON (optional)</strong>
           <input type="file" id="task-file" accept="application/json,.json">
           <span>Uses <code>start_cell_id</code>, inclusive <code>end_cell_id</code>, and <code>points</code>.</span>
         </label>
-        <label class="file-box tasks-file">
+        <div class="file-box tasks-file">
           <strong>Student notes (optional)</strong>
-          <input type="file" id="notes-files" accept="application/json,.json" multiple>
-          <span>Select one notes JSON per student, in the same order as the student submissions.</span>
-          <ul class="selected-files" id="selected-notes-files" aria-live="polite"></ul>
-        </label>
+          <input class="file-picker-input" type="file" id="notes-files" accept="application/json,.json" multiple>
+          <label class="file-picker-button" for="notes-files">Add notes files</label>
+          <span class="file-picker-help">Notes are matched by filename, not order—for example, <code>alice.ipynb</code> matches <code>alice.json</code> or <code>alice.notes.json</code>.</span>
+          <div class="file-list" id="notes-file-list" aria-live="polite"></div>
+        </div>
       </div>
       <div class="loader-actions">
         <button type="button" class="primary" id="open-selected">Open selected notebooks</button>
@@ -220,6 +338,13 @@
       <label>Short comment (optional)
         <input id="grade-comment" autocomplete="off">
       </label>
+      <div class="grade-auto-message" id="grade-auto-message" hidden>
+        This task has no differences and is always graded automatically with 0 points.
+      </div>
+      <section class="grade-notes" aria-labelledby="grade-notes-title">
+        <h3 id="grade-notes-title">Notes for this task</h3>
+        <div id="grade-notes-list" class="grade-notes-list"></div>
+      </section>
       <label>After saving
         <select id="grade-destination">
           <option value="stay">Stay here</option>
@@ -229,23 +354,45 @@
       </label>
       <div class="dialog-actions">
         <button type="button" id="grade-cancel">Cancel</button>
-        <button type="submit" class="primary">Save grade</button>
+        <button type="submit" class="primary" id="grade-submit">Save grade</button>
       </div>
     </form>
   </dialog>
+  <dialog id="notebook-grade-dialog">
+    <form class="grade-form" id="notebook-grade-form" method="dialog">
+      <h2>Grade whole notebook</h2>
+      <div class="grade-context" id="notebook-grade-context"></div>
+      <label>Notebook grade
+        <input id="notebook-grade-value" type="number" min="0" step="any" autocomplete="off" required>
+      </label>
+      <label>Short comment (optional)
+        <input id="notebook-grade-comment" autocomplete="off">
+      </label>
+      <div class="dialog-actions">
+        <button type="button" id="notebook-grade-cancel">Cancel</button>
+        <button type="submit" class="primary">Save notebook grade</button>
+      </div>
+    </form>
+  </dialog>
+  <div class="navigation-status" id="navigation-status" role="status" aria-live="polite" hidden>
+    <span class="navigation-status-dot" aria-hidden="true"></span>
+    <span class="navigation-status-text" id="navigation-status-text"></span>
+  </div>
   <div class="toast" id="toast" hidden></div>
 
   <script src="./html-sanitize.js?v=jupyter-md-1"></script>
-  <script src="./notebook-styles.js?v=tall-outputs-1"></script>
-  <script src="./notebook-viewer.js?v=math-notes-1"></script>
-  <script src="./notebook-diff-mode.js?v=viewer-split-1"></script>
+  <script src="./notebook-styles.js?v=standalone-diff-regex-css-1"></script>
+  <script src="./notebook-viewer.js?v=diff-selection-right-3"></script>
+  <script src="./notebook-diff-mode.js?v=standalone-diff-regex-1"></script>
   <script src="./marked.umd.js?v=marked-17.0.6"></script>
   <script src="./marked-bundle.js?v=marked-17.0.6"></script>
+  <script src="./jsdiff.min.js?v=jsdiff-9.0.0"></script>
   <script src="./jupyter-remove-math.js?v=jupyter-removemath-1"></script>
-  <script src="./ipynb-to-html.js?v=markdown-diff-1"></script>
-  <script src="./notebook-diff.js?v=markdown-diff-1"></script>
+  <script src="./ipynb-to-html.js?v=standalone-diff-regex-1"></script>
+  <script src="./notebook-diff.js?v=standalone-diff-regex-1"></script>
   <script src="./multi-notebook-tasks.js?v=multi-grader-4"></script>
-  <script src="./multi-notebook-core.js?v=multi-grader-4"></script>
-  <script src="./multi-notebook-grader.js?v=multi-grader-13"></script>
+  <script src="./multi-notebook-core.js?v=measured-output-4"></script>
+  <script src="./multi-notebook-cache.js?v=decoded-neighbors-6"></script>
+  <script src="./multi-notebook-grader.js?v=column-notebook-grade-3"></script>
 </body>
 </html>

@@ -6,6 +6,7 @@ lives in ``ipynb-to-html.js``. This script only parses argv and shells out to No
 
 Usage:
     python ipynb-to-html.py notebook.ipynb
+    python ipynb-to-html.py --settings settings.json
     python ipynb-to-html.py notebook.ipynb -o out.html
     python ipynb-to-html.py notebook.ipynb --notes notes.json
     python ipynb-to-html.py notebook.ipynb --readonly-notes
@@ -47,7 +48,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("notebook", type=Path, help="Path to the .ipynb file")
+    p.add_argument("notebook", type=Path, nargs="?", help="Path to the .ipynb file")
+    p.add_argument(
+        "--settings",
+        type=Path,
+        default=None,
+        help="JSON with notebook and optional diff and notes paths",
+    )
     p.add_argument("-o", "--output", type=Path, default=None, help="Output HTML path")
     p.add_argument("--title", default=None, help="Document title (default: notebook stem)")
     p.add_argument(
@@ -55,6 +62,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=None,
         help="Include this notes JSON file in the page",
+    )
+    p.add_argument(
+        "--diff",
+        type=Path,
+        default=None,
+        help="Older/base notebook to compare with the primary notebook",
     )
     p.add_argument(
         "--readonly-notes",
@@ -94,7 +107,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=True,
         help="Collapse outputs taller than the screen (default: on)",
     )
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.notebook is None and args.settings is None:
+        p.error("notebook or --settings is required")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -113,13 +129,19 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    cmd: list[str] = [node, str(js), str(args.notebook)]
+    cmd: list[str] = [node, str(js)]
+    if args.notebook is not None:
+        cmd.append(str(args.notebook))
+    if args.settings is not None:
+        cmd.extend(["--settings", str(args.settings)])
     if args.output is not None:
         cmd.extend(["-o", str(args.output)])
     if args.title is not None:
         cmd.extend(["--title", args.title])
     if args.notes is not None:
         cmd.extend(["--notes", str(args.notes)])
+    if args.diff is not None:
+        cmd.extend(["--diff", str(args.diff)])
     if args.readonly_notes:
         cmd.append("--readonly-notes")
     if args.source_name is not None:

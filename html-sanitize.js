@@ -365,6 +365,7 @@
       }
       if (!ALLOWED[tag]) continue;
       var attrs = sanitizeAttrs(tag, rawAttrs);
+      if (tag === "img") attrs += ' loading="lazy" decoding="async"';
       if (VOID[tag]) out.push("<" + tag + attrs + ">");
       else if (selfClose) out.push("<" + tag + attrs + "></" + tag + ">");
       else out.push("<" + tag + attrs + ">");
@@ -379,7 +380,7 @@
       return '<div class="output-body html-out">[image omitted]</div>';
     }
     return '<div class="output-body html-out"><img alt="' + subtype +
-      ' output" src="data:image/' + subtype + ";base64," + b64 + '"></div>';
+      ' output" loading="lazy" decoding="async" src="data:image/' + subtype + ";base64," + b64 + '"></div>';
   }
 
   // Text the browser shows for sanitized notebook HTML. Dropped elements such
