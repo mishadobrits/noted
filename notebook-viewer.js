@@ -2725,8 +2725,15 @@ async function makeHtmlSelfContained(html) {
           const cardRect = card.getBoundingClientRect();
           const startStrokeWidth = parseFloat(getComputedStyle(pair.start).getPropertyValue("--range-boundary-thickness")) || startRect.height;
           const endStrokeWidth = parseFloat(getComputedStyle(pair.end).getPropertyValue("--range-boundary-thickness")) || endRect.height;
-          const topY = startRect.top + Math.max(startRect.height, 1) / 2 - rowRect.top;
-          const bottomY = endRect.top + Math.max(endRect.height, 1) / 2 - rowRect.top;
+          const startY = startRect.top + Math.max(startRect.height, 1) / 2 - rowRect.top;
+          const endY = endRect.top + Math.max(endRect.height, 1) / 2 - rowRect.top;
+          const startLeft = startRect.left - rowRect.left;
+          const endLeft = endRect.left - rowRect.left;
+          const startCornerRadius = Math.max(0, (parseFloat(getComputedStyle(pair.start).getPropertyValue("--radius")) || 0) - startStrokeWidth / 2);
+          const endCornerRadius = Math.max(0, (parseFloat(getComputedStyle(pair.end).getPropertyValue("--radius")) || 0) - endStrokeWidth / 2);
+          const startsOnTop = startY <= endY;
+          const topY = startsOnTop ? startY : endY;
+          const bottomY = startsOnTop ? endY : startY;
           const x1 = Math.max(startRect.right, endRect.right) - rowRect.left;
           const x2 = cardRect.left - rowRect.left;
           const y2 = cardRect.top + Math.min(cardRect.height / 2, 14) - rowRect.top;
@@ -2740,6 +2747,10 @@ async function makeHtmlSelfContained(html) {
             yBottom: Math.max(topY, bottomY),
             x2: x2,
             y2: y2,
+            topLineX: startsOnTop ? startLeft : endLeft,
+            bottomLineX: startsOnTop ? endLeft : startLeft,
+            topCornerRadius: startsOnTop ? startCornerRadius : endCornerRadius,
+            bottomCornerRadius: startsOnTop ? endCornerRadius : startCornerRadius,
             rangeStrokeWidth: Math.max(startStrokeWidth, endStrokeWidth, 1),
             noteId: String(id),
             anchorIndex: anchorIndex,
@@ -2783,13 +2794,17 @@ async function makeHtmlSelfContained(html) {
           const middleLane = route ? cellRangeRouteLaneAt(cellRangeRoutes, route, svgTop + yMid) : 0;
           const xCusp = seg.x1 + depth + middleLane * CELL_RANGE_ROUTE_LANE_SPACING;
           const connectorMid = (xCusp + seg.x2) / 2;
-          d = "M " + seg.x1 + " " + y1 +
+          d = "M " + (seg.topLineX - seg.topCornerRadius) + " " + (y1 + seg.topCornerRadius) +
+            " Q " + (seg.topLineX - seg.topCornerRadius) + " " + y1 + ", " + seg.topLineX + " " + y1 +
+            " L " + seg.x1 + " " + y1 +
             " C " + topX + " " + y1 + ", " + topX + " " + (y1 + radius * 0.35) + ", " + topX + " " + (y1 + radius) +
             cellRangeRoutedStem(cellRangeRoutes, route, y1 + radius, upperY, svgTop, xCurve) +
             " C " + upperX + " " + upperY + ", " + upperX + " " + (yMid - radius * 0.35) + ", " + xCusp + " " + yMid +
             " C " + lowerX + " " + (yMid + radius * 0.35) + ", " + lowerX + " " + lowerY + ", " + lowerX + " " + lowerY +
             cellRangeRoutedStem(cellRangeRoutes, route, lowerY, yBottom - radius, svgTop, xCurve) +
             " C " + bottomX + " " + (yBottom - radius * 0.35) + ", " + bottomX + " " + yBottom + ", " + seg.x1 + " " + yBottom +
+            " L " + seg.bottomLineX + " " + yBottom +
+            " Q " + (seg.bottomLineX - seg.bottomCornerRadius) + " " + yBottom + ", " + (seg.bottomLineX - seg.bottomCornerRadius) + " " + (yBottom - seg.bottomCornerRadius) +
             " M " + xCusp + " " + yMid +
             " C " + connectorMid + " " + yMid + ", " + connectorMid + " " + y2 + ", " + seg.x2 + " " + y2;
         } else if (seg.xRun != null && seg.xRun > seg.x1 + 1) {

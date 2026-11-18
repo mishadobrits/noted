@@ -852,31 +852,11 @@ body.note-selection-active .between-cells-mark:not(.is-selected) {
 .between-cells-mark.cell-range-boundary {
   border-radius: 0;
   box-shadow: none;
-  transform-origin: center center;
-  transition: opacity 0.14s ease, transform 0.14s ease;
+  /* The complete range outline is drawn by one SVG path; this remains a hit target. */
+  background-color: transparent !important;
 }
 .between-cells-mark.cell-range-boundary::before {
-  content: "";
-  position: absolute;
-  left: calc(-1 * var(--radius));
-  width: var(--radius);
-  height: var(--radius);
-  box-sizing: border-box;
-  border-left: var(--range-boundary-thickness, var(--cell-range-brace-thickness)) solid var(--between-color);
-  pointer-events: none;
-}
-.between-cells-mark.cell-range-boundary[data-range-boundary="start"]::before {
-  top: 0;
-  border-top: var(--range-boundary-thickness, var(--cell-range-brace-thickness)) solid var(--between-color);
-  border-radius: var(--radius) 0 0 0;
-}
-.between-cells-mark.cell-range-boundary[data-range-boundary="end"]::before {
-  bottom: 0;
-  border-bottom: var(--range-boundary-thickness, var(--cell-range-brace-thickness)) solid var(--between-color);
-  border-radius: 0 0 0 var(--radius);
-}
-.between-cells-mark.cell-range-boundary.is-selected {
-  transform: scaleY(1.6);
+  content: none;
 }
 .modal-backdrop {
   display: none;
