@@ -2979,10 +2979,13 @@ async function makeHtmlSelfContained(html) {
             out.push({
               note_id: norm.note_id,
               anchor_index: ai,
+              anchor_count: norm.anchors.length,
               cell_id: boundary.cell_id,
               side: boundary.side,
               line: 0,
               range_boundary: boundary.range_boundary,
+              range_start: range.start,
+              range_end: range.end,
               color: norm.color,
               opacity: noteOpacity(norm),
               has_comment: !!((norm.header && String(norm.header).trim()) || (norm.comment && String(norm.comment).trim()))
@@ -3023,6 +3026,19 @@ async function makeHtmlSelfContained(html) {
     const lineA = betweenCellLinePos(a);
     const lineB = betweenCellLinePos(b);
     if (lineA !== lineB) return groupA === 0 ? lineA - lineB : lineB - lineA;
+    if (a.range_boundary && b.range_boundary && a.range_boundary === b.range_boundary) {
+      // Outer starts precede inner starts; inner ends precede outer ends.
+      // For identical ranges, more-anchored notes take the outer position.
+      const nestingDirection = a.range_boundary === "start" ? 1 : -1;
+      const oppositeA = nestingDirection === 1 ? Number(a.range_end) : Number(a.range_start);
+      const oppositeB = nestingDirection === 1 ? Number(b.range_end) : Number(b.range_start);
+      if (oppositeA !== oppositeB) return oppositeB - oppositeA;
+      const anchorCountA = Number(a.anchor_count) || 0;
+      const anchorCountB = Number(b.anchor_count) || 0;
+      if (anchorCountA !== anchorCountB) return nestingDirection * (anchorCountB - anchorCountA);
+      if (a.note_id !== b.note_id) return nestingDirection * (a.note_id < b.note_id ? -1 : 1);
+      return nestingDirection * ((a.anchor_index | 0) - (b.anchor_index | 0));
+    }
     if (a.note_id !== b.note_id) return a.note_id < b.note_id ? -1 : 1;
     return (a.anchor_index | 0) - (b.anchor_index | 0);
   }
