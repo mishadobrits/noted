@@ -2723,6 +2723,8 @@ async function makeHtmlSelfContained(html) {
           const startRect = pair.start.getBoundingClientRect();
           const endRect = pair.end.getBoundingClientRect();
           const cardRect = card.getBoundingClientRect();
+          const startStrokeWidth = parseFloat(getComputedStyle(pair.start).getPropertyValue("--range-boundary-thickness")) || startRect.height;
+          const endStrokeWidth = parseFloat(getComputedStyle(pair.end).getPropertyValue("--range-boundary-thickness")) || endRect.height;
           const topY = startRect.top + Math.max(startRect.height, 1) / 2 - rowRect.top;
           const bottomY = endRect.top + Math.max(endRect.height, 1) / 2 - rowRect.top;
           const x1 = Math.max(startRect.right, endRect.right) - rowRect.left;
@@ -2738,6 +2740,7 @@ async function makeHtmlSelfContained(html) {
             yBottom: Math.max(topY, bottomY),
             x2: x2,
             y2: y2,
+            rangeStrokeWidth: Math.max(startStrokeWidth, endStrokeWidth, 1),
             noteId: String(id),
             anchorIndex: anchorIndex,
             routeKey: String(id) + ":" + anchorIndex,
@@ -2805,7 +2808,11 @@ async function makeHtmlSelfContained(html) {
         const lineGroup = document.createElementNS("http://www.w3.org/2000/svg", "g");
         lineGroup.setAttribute("class", "note-connector-group" + (seg.isRangeBrace ? " cell-range-brace" : ""));
         lineGroup.setAttribute("data-note", seg.noteId);
-        if (seg.isRangeBrace) lineGroup.setAttribute("data-anchor", seg.anchorIndex);
+        if (seg.isRangeBrace) {
+          lineGroup.setAttribute("data-anchor", seg.anchorIndex);
+          lineGroup.style.setProperty("--cell-range-brace-thickness", seg.rangeStrokeWidth + "px");
+          lineGroup.style.setProperty("--cell-range-brace-selected-width", (seg.rangeStrokeWidth * 1.6) + "px");
+        }
         lineGroup.appendChild(path);
         svg.appendChild(lineGroup);
       });

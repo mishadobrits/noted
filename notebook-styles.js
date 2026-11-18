@@ -150,6 +150,8 @@ body.note-selection-active .note-connector-group:not(.is-selected) {
 }
 .note-connector-group.cell-range-brace .note-connector-line {
   stroke-width: var(--cell-range-brace-thickness);
+  /* Boundary bars end flat; a round SVG cap overlaps them and creates a dark seam. */
+  stroke-linecap: butt;
 }
 .note-connector-group.cell-range-brace.is-selected .note-connector-line {
   stroke-width: var(--cell-range-brace-selected-width);
