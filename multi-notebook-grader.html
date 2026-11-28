@@ -396,6 +396,12 @@
           <span class="file-picker-help">Notes are matched by filename, not order—for example, <code>alice.ipynb</code> matches <code>alice.json</code> or <code>alice.notes.json</code>.</span>
           <div class="file-list" id="notes-file-list" aria-live="polite"></div>
         </div>
+        <div class="file-box tasks-file">
+          <label for="grades-file"><strong>Grades JSON (optional)</strong></label>
+          <input type="file" id="grades-file" accept="application/json,.json">
+          <button type="button" id="clear-grades-file" hidden>Remove grades file</button>
+          <span class="file-picker-help">Use a file saved with Export grades. Imported grades update matching students and tasks.</span>
+        </div>
       </div>
       <div class="loader-actions">
         <button type="button" class="primary" id="open-selected">Open selected notebooks</button>

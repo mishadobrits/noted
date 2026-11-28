@@ -7,6 +7,8 @@
   var studentInput = document.getElementById("student-files");
   var studentFileList = document.getElementById("student-file-list");
   var taskInput = document.getElementById("task-file");
+  var gradesInput = document.getElementById("grades-file");
+  var clearGradesFile = document.getElementById("clear-grades-file");
   var notesInput = document.getElementById("notes-files");
   var notesFileList = document.getElementById("notes-file-list");
   var downloadSettingsButton = document.getElementById("download-settings");
@@ -452,6 +454,50 @@
       }));
     }
     catch (error) { /* local files may disallow persistent storage */ }
+  }
+
+  function importGrades(data) {
+    var taskRecords = data && (data.taskGrades === undefined ? data.grades : data.taskGrades);
+    var notebookRecords = data && (data.notebookGrades === undefined ? [] : data.notebookGrades);
+    if (!Array.isArray(taskRecords) || !Array.isArray(notebookRecords)) {
+      throw new Error("Choose a grades JSON file saved with Export grades.");
+    }
+    if (data.baseNotebook != null && data.baseNotebook !== state.baseName) {
+      throw new Error("These grades belong to a different base notebook: " + data.baseNotebook);
+    }
+    var students = new Set(state.submissions.map(function (item) { return item.name; }));
+    if (students.size !== state.submissions.length) throw new Error("Importing grades requires unique student filenames.");
+    var tasks = new Map(state.tasks.map(function (task) { return [task.id, task]; }));
+    var total = state.tasks.reduce(function (sum, task) { return sum + task.points; }, 0);
+    var taskGrades = Object.assign(Object.create(null), state.grades);
+    var notebookGrades = Object.assign(Object.create(null), state.notebookGrades);
+    function validate(record, maximum) {
+      if (!record || !students.has(record.student)) throw new Error("Grades reference an unknown student notebook.");
+      if (!Number.isFinite(record.grade) || record.grade < 0 || record.grade > maximum) {
+        throw new Error("Invalid grade for " + record.student + ". Expected 0 to " + maximum + ".");
+      }
+    }
+    taskRecords.forEach(function (record) {
+      var task = record && tasks.get(record.taskId);
+      if (!task) throw new Error("Grades reference a task outside the selected task ranges.");
+      validate(record, task.points);
+      taskGrades[task.id + "::" + record.student] = record;
+      if (record.source !== "automatic-no-diff") delete notebookGrades[record.student];
+    });
+    notebookRecords.forEach(function (record) {
+      validate(record, total);
+      if (!Number.isFinite(record.maximum) || record.maximum < record.grade || record.maximum > total) {
+        throw new Error("Invalid whole-notebook maximum for " + record.student + ".");
+      }
+      state.tasks.forEach(function (task) {
+        var key = task.id + "::" + record.student;
+        if (taskGrades[key] && taskGrades[key].source !== "automatic-no-diff") delete taskGrades[key];
+      });
+      notebookGrades[record.student] = record;
+    });
+    state.grades = taskGrades;
+    state.notebookGrades = notebookGrades;
+    persistGrades();
   }
 
   function download(name, value) {
@@ -2867,7 +2913,7 @@
     }
   };
 
-  function openNotebooks(base, baseName, submissions, taskDefinitions, baseIdentity) {
+  function openNotebooks(base, baseName, submissions, taskDefinitions, baseIdentity, grades) {
     if (!base || !Array.isArray(base.cells)) throw new Error("The base file is not a notebook.");
     if (!submissions.length) throw new Error("Choose at least one student submission.");
     submissions.forEach(function (submission) {
@@ -2893,6 +2939,7 @@
     state.currentLogicalIndex = state.tasks[0].startCell;
     state.basePosition = { logicalIndex: state.currentLogicalIndex, progress: 0 };
     loadGrades();
+    if (grades !== undefined) importGrades(grades);
     state.columns = submissions.map(buildColumnModel);
     setStatus("Preparing the visible notebook and warm neighbors…", false);
     return renderColumns().then(function () {
@@ -2908,10 +2955,17 @@
     });
   }
 
+  gradesInput.addEventListener("change", function () { clearGradesFile.hidden = !gradesInput.files.length; });
+  clearGradesFile.addEventListener("click", function () {
+    gradesInput.value = "";
+    clearGradesFile.hidden = true;
+  });
+
   document.getElementById("open-selected").addEventListener("click", function () {
     var baseFile = baseInput.files && baseInput.files[0];
     var studentFiles = selectedStudentFiles.slice();
     var taskFile = taskInput.files && taskInput.files[0];
+    var gradesFile = gradesInput.files[0];
     var notesFiles = selectedNotesFiles.slice();
     if (!baseFile || !studentFiles.length) {
       setStatus("Choose one base notebook and at least one student submission.", true);
@@ -2930,7 +2984,9 @@
       return;
     }
     setStatus("Reading notebooks…", false);
-    Promise.all([readFile(baseFile), readFile(taskFile)]).then(function (values) {
+    var openButton = document.getElementById("open-selected");
+    openButton.disabled = true;
+    Promise.all([readFile(baseFile), readFile(taskFile), gradesFile ? readFile(gradesFile) : undefined]).then(function (values) {
       var submissions = studentFiles.map(function (file, index) {
         return {
           name: file.name,
@@ -2938,8 +2994,14 @@
           notesFile: notesByStudent[index],
         };
       });
-      return openNotebooks(values[0], baseFile.name, submissions, values[1], cache.fileIdentity(baseFile));
-    }).catch(function (error) { setStatus(error.message, true); });
+      return openNotebooks(values[0], baseFile.name, submissions, values[1], cache.fileIdentity(baseFile), values[2]);
+    }).then(function () {
+      if (gradesFile && gradesInput.files[0] === gradesFile) {
+        gradesInput.value = "";
+        clearGradesFile.hidden = true;
+      }
+    }).catch(function (error) { setStatus(error.message, true); })
+      .finally(function () { openButton.disabled = false; });
   });
 
   document.addEventListener("keydown", handleNavigationKey, true);
