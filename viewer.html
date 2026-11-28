@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title></title>
+<link rel="stylesheet" href="./export-settings-dialog.css">
 <style>
   :root {
     --bg: #f6f4ef;
@@ -197,89 +198,6 @@
   }
   .notebook-upload-dialog p { color: var(--muted); }
   .notebook-upload-dialog .upload-warning { padding: 0.55rem 0.65rem; border-left: 3px solid #b7791f; background: #fff8e6; color: #6b4b12; }
-  .setting-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 1rem;
-  }
-  .setting-row label {
-    font-size: 0.95rem;
-    font-weight: 600;
-  }
-  .setting-row + .setting-row { margin-top: 0.75rem; }
-  .download-defaults-editor {
-    display: grid;
-    gap: 0.5rem;
-    margin-top: 1rem;
-    padding: 0.75rem;
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    background: #f8faf9;
-  }
-  .download-defaults-editor .download-defaults-editor {
-    margin-top: 0.35rem;
-    padding-left: 0.8rem;
-    border-left-width: 3px;
-  }
-  .download-defaults-editor select { min-width: 12rem; }
-  .settings-help { margin: -0.25rem 0 0.9rem; color: var(--muted); font-size: 0.84rem; }
-  .setting-number {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.35rem;
-    color: var(--muted);
-    font-size: 0.85rem;
-  }
-  .setting-number input {
-    width: 5rem;
-    padding: 0.35rem 0.45rem;
-    border: 1px solid var(--line);
-    border-radius: 0.3rem;
-    background: #fff;
-    color: var(--ink);
-    font: inherit;
-  }
-  .switch {
-    position: relative;
-    display: inline-block;
-    width: 2.55rem;
-    height: 1.45rem;
-    flex: 0 0 auto;
-  }
-  .switch input {
-    position: absolute;
-    inset: 0;
-    margin: 0;
-    opacity: 0;
-    cursor: pointer;
-  }
-  .switch-track {
-    display: block;
-    width: 100%;
-    height: 100%;
-    border-radius: 999px;
-    background: #d9d2c5;
-    transition: background 0.12s ease;
-  }
-  .switch-track::after {
-    content: "";
-    position: absolute;
-    top: 0.16rem;
-    left: 0.16rem;
-    width: 1.13rem;
-    height: 1.13rem;
-    border-radius: 50%;
-    background: #fff;
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
-    transition: transform 0.12s ease;
-  }
-  .switch input:checked + .switch-track { background: var(--accent); }
-  .switch input:checked + .switch-track::after { transform: translateX(1.1rem); }
-  .switch input:focus-visible + .switch-track {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-  }
   button {
     font: inherit;
     font-size: 0.95rem;
@@ -485,73 +403,7 @@
       <button type="button" class="primary" id="btn-regex-apply">Apply</button>
     </div>
   </dialog>
-  <dialog class="settings-dialog" id="settings-dialog" aria-labelledby="settings-dialog-title">
-    <h2 id="settings-dialog-title">HTML export settings</h2>
-    <p class="settings-help">Saved automatically and used when compiling future HTML downloads.</p>
-    <div class="setting-row">
-      <label for="allow-notes">Allow editing notes</label>
-      <span class="switch">
-        <input type="checkbox" id="allow-notes" role="switch" checked>
-        <span class="switch-track"></span>
-      </span>
-    </div>
-    <div class="setting-row">
-      <label for="allow-note-anchors">Allow anchors on notes</label>
-      <span class="switch">
-        <input type="checkbox" id="allow-note-anchors" role="switch" checked>
-        <span class="switch-track"></span>
-      </span>
-    </div>
-    <div class="setting-row">
-      <label for="hide-tall-outputs">Hide tall outputs initially</label>
-      <span class="switch">
-        <input type="checkbox" id="hide-tall-outputs" role="switch" checked>
-        <span class="switch-track"></span>
-      </span>
-    </div>
-    <div class="setting-row">
-      <label for="note-focus-highlighting">Highlight notes on hover and click</label>
-      <span class="switch">
-        <input type="checkbox" id="note-focus-highlighting" role="switch">
-        <span class="switch-track"></span>
-      </span>
-    </div>
-    <div class="setting-row">
-      <label for="auto-color-notes">Automatically color new notes</label>
-      <span class="switch">
-        <input type="checkbox" id="auto-color-notes" role="switch">
-        <span class="switch-track"></span>
-      </span>
-    </div>
-    <div class="setting-row">
-      <label for="show-note-copy-buttons">Show copy buttons on notes</label>
-      <span class="switch">
-        <input type="checkbox" id="show-note-copy-buttons" role="switch" checked>
-        <span class="switch-track"></span>
-      </span>
-    </div>
-    <div class="setting-row">
-      <label for="note-column-spacing">Note-column spacing</label>
-      <span class="setting-number">
-        <input type="number" id="note-column-spacing" min="0.5" max="8" step="0.125" value="5.125" inputmode="decimal">
-        <span>rem</span>
-      </span>
-    </div>
-    <div class="setting-row">
-      <label for="connector-thickness">Connector and range-line thickness</label>
-      <span class="setting-number">
-        <input type="number" id="connector-thickness" min="0.0625" max="0.5" step="0.015625" value="0.140625" inputmode="decimal">
-        <span>rem</span>
-      </span>
-    </div>
-    <div id="default-download-settings-editor" class="download-defaults-editor"></div>
-    <div class="row">
-      <button type="button" id="btn-settings-download">Download settings</button>
-      <button type="button" id="btn-settings-upload">Upload settings</button>
-      <button type="button" id="btn-settings-reset">Reset defaults</button>
-      <button type="button" class="primary" id="btn-settings-close">Set</button>
-    </div>
-  </dialog>
+  <dialog class="settings-dialog" id="settings-dialog" aria-labelledby="settings-dialog-title"></dialog>
   <input type="file" id="settings-file" accept="application/json,.json" hidden>
   <input type="file" id="context-notebook-file" accept=".ipynb,application/json,application/x-ipynb+json" hidden>
   <dialog class="notebook-upload-dialog" id="notebook-upload-dialog" aria-labelledby="notebook-upload-dialog-title">
@@ -569,6 +421,7 @@
       <button type="button" data-upload-choice="replace-new">Replace new (right)</button>
     </div>
   </dialog>
+  <script src="./export-settings-dialog.js"></script>
   <script src="./html-sanitize.js?v=jupyter-md-1"></script>
   <script src="./notebook-styles.js?v=structural-latex-css-1"></script>
   <script src="./notebook-viewer.js?v=note-anchor-add-1"></script>
@@ -1696,125 +1549,16 @@
   showNoteCopyButtonsInput.checked = showNoteCopyButtons;
   noteColumnSpacingInput.value = String(notesHorizontalGap);
   connectorThicknessInput.value = String(noteConnectorThickness);
-  var downloadSettingsInputId = 0;
-  function downloadSettingRow(labelText, control) {
-    var row = document.createElement("div");
-    row.className = "setting-row";
-    var label = document.createElement("label");
-    var id = "download-setting-" + (++downloadSettingsInputId);
-    control.id = id;
-    label.setAttribute("for", id);
-    label.textContent = labelText;
-    row.appendChild(label);
-    row.appendChild(control);
-    return row;
-  }
-  function downloadSettingSwitch(key, label, settings, onChange) {
-    var wrap = document.createElement("span");
-    wrap.className = "switch";
-    var input = document.createElement("input");
-    input.type = "checkbox";
-    input.setAttribute("role", "switch");
-    input.checked = settings[key] !== false;
-    var track = document.createElement("span");
-    track.className = "switch-track";
-    wrap.appendChild(input);
-    wrap.appendChild(track);
-    input.addEventListener("change", function () {
-      settings[key] = input.checked;
-      onChange();
-    });
-    var row = downloadSettingRow(label, wrap);
-    row.querySelector("label").setAttribute("for", input.id = wrap.id + "-input");
-    return row;
-  }
-  function renderViewerDownloadSettingsEditor(container, settings, onChange) {
-    container.innerHTML = "";
-    container.appendChild(downloadSettingSwitch("hideTallOutputs", "Hide tall outputs initially", settings, onChange));
-    container.appendChild(downloadSettingSwitch("allowNotes", "Allow editing notes", settings, onChange));
-    container.appendChild(downloadSettingSwitch("allowNoteAnchors", "Allow anchors on notes", settings, onChange));
-    container.appendChild(downloadSettingSwitch("showNoteCopyButtons", "Show copy buttons on notes", settings, onChange));
-    container.appendChild(downloadSettingSwitch("noteFocusHighlighting", "Highlight notes on hover and click", settings, onChange));
-    container.appendChild(downloadSettingSwitch("autoColorNotes", "Automatically color new notes", settings, onChange));
-    function numberRow(key, label, min, max, step) {
-      var wrap = document.createElement("span");
-      wrap.className = "setting-number";
-      var input = document.createElement("input");
-      input.type = "number";
-      input.min = String(min);
-      input.max = String(max);
-      input.step = String(step);
-      input.value = String(settings[key]);
-      input.addEventListener("change", function () {
-        settings[key] = key === "notesHorizontalGap"
-          ? normalizeNotesHorizontalGap(input.value)
-          : normalizeNoteConnectorThickness(input.value);
-        input.value = String(settings[key]);
-        onChange();
-      });
-      var unit = document.createElement("span");
-      unit.textContent = "rem";
-      wrap.appendChild(input);
-      wrap.appendChild(unit);
-      var row = downloadSettingRow(label, wrap);
-      row.querySelector("label").setAttribute("for", input.id = wrap.id + "-input");
-      container.appendChild(row);
-    }
-    numberRow("notesHorizontalGap", "Note-column spacing", 0.5, 8, 0.125);
-    numberRow("noteConnectorThickness", "Connector and range-line thickness", 0.0625, 0.5, 0.015625);
-
-    var nested = document.createElement("div");
-    nested.className = "download-defaults-editor";
-    var title = document.createElement("strong");
-    title.textContent = "Defaults for downloads made from exported HTML";
-    nested.appendChild(title);
-    var select = document.createElement("select");
-    select.innerHTML = '<option value="same">Same as these settings</option><option value="custom">Custom</option>';
-    select.value = settings.defaultDownloadSettings === "same" ? "same" : "custom";
-    nested.appendChild(downloadSettingRow("Mode", select));
-    select.addEventListener("change", function () {
-      settings.defaultDownloadSettings = select.value === "same"
-        ? "same"
-        : normalizeViewerDownloadSettings({}, settings);
-      onChange();
-      renderViewerDownloadSettingsEditor(container, settings, onChange);
-    });
-    if (settings.defaultDownloadSettings !== "same") {
-      var child = document.createElement("div");
-      child.className = "download-defaults-editor";
-      nested.appendChild(child);
-      renderViewerDownloadSettingsEditor(child, settings.defaultDownloadSettings, onChange);
-    }
-    container.appendChild(nested);
-  }
   function defaultDownloadSettingsChanged() {
     rememberSettings();
     invalidateDiffBuild();
     if (baseNb && headNb) updateActions();
   }
   function renderDefaultDownloadSettingsEditor() {
-    defaultDownloadSettingsEditor.innerHTML = "";
-    var title = document.createElement("strong");
-    title.textContent = "Defaults for downloads made from exported HTML";
-    title.hidden = settingsDialogMode === "defaults";
-    defaultDownloadSettingsEditor.appendChild(title);
-    var select = document.createElement("select");
-    select.innerHTML = '<option value="same">Same as current HTML settings</option><option value="custom">Custom</option>';
-    select.value = defaultDownloadSettings === "same" ? "same" : "custom";
-    defaultDownloadSettingsEditor.appendChild(downloadSettingRow("Mode", select));
-    select.addEventListener("change", function () {
-      defaultDownloadSettings = select.value === "same"
-        ? "same"
-        : normalizeViewerDownloadSettings({}, currentViewerDownloadSettings("same"));
+    NotedSettingsDialog.renderDefaults(defaultDownloadSettingsEditor, currentViewerDownloadSettings, function (value) {
+      defaultDownloadSettings = value;
       defaultDownloadSettingsChanged();
-      renderDefaultDownloadSettingsEditor();
-    });
-    if (defaultDownloadSettings !== "same") {
-      var child = document.createElement("div");
-      child.className = "download-defaults-editor";
-      defaultDownloadSettingsEditor.appendChild(child);
-      renderViewerDownloadSettingsEditor(child, defaultDownloadSettings, defaultDownloadSettingsChanged);
-    }
+    }, settingsDialogMode === "defaults");
   }
   renderDefaultDownloadSettingsEditor();
   function applyHideTallOutputs() {

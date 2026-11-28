@@ -11,8 +11,7 @@
   var clearGradesFile = document.getElementById("clear-grades-file");
   var notesInput = document.getElementById("notes-files");
   var notesFileList = document.getElementById("notes-file-list");
-  var downloadSettingsButton = document.getElementById("download-settings");
-  var uploadSettingsButton = document.getElementById("upload-settings");
+  var settingsDialog = document.getElementById("settings-dialog");
   var settingsFileInput = document.getElementById("settings-file");
   var loadStatus = document.getElementById("load-status");
   var columnsRoot = document.getElementById("columns");
@@ -128,6 +127,42 @@
   }
 
   var initialHtmlExportSettings = defaultHtmlExportSettings();
+  var settingsStatus = settingsDialog.querySelector(".settings-help");
+  settingsStatus.setAttribute("role", "status");
+
+  function syncSettingsDialog() {
+    NotedSettingsDialog.fields.forEach(function (field) {
+      var input = document.getElementById(field.id);
+      if (input.type === "checkbox") input.checked = initialHtmlExportSettings[field.key];
+      else input.value = initialHtmlExportSettings[field.key];
+    });
+    NotedSettingsDialog.renderDefaults(document.getElementById("default-download-settings-editor"),
+      function () { return initialHtmlExportSettings; },
+      function (value) { initialHtmlExportSettings.defaultDownloadSettings = value; });
+  }
+
+  NotedSettingsDialog.fields.forEach(function (field) {
+    var input = document.getElementById(field.id);
+    input.addEventListener("change", function () {
+      if (input.type === "checkbox") initialHtmlExportSettings[field.key] = input.checked;
+      else {
+        var normalize = field.key === "notesHorizontalGap" ? normalizeNotesHorizontalGap : normalizeNoteConnectorThickness;
+        initialHtmlExportSettings[field.key] = normalize(input.value);
+        input.value = initialHtmlExportSettings[field.key];
+      }
+    });
+  });
+  document.getElementById("btn-settings").addEventListener("click", function () {
+    settingsStatus.textContent = "Used when exporting graded notebooks as HTML.";
+    syncSettingsDialog();
+    settingsDialog.showModal();
+  });
+  document.getElementById("btn-settings-reset").addEventListener("click", function () {
+    initialHtmlExportSettings = defaultHtmlExportSettings();
+    syncSettingsDialog();
+    settingsStatus.textContent = "Defaults restored.";
+  });
+  document.getElementById("btn-settings-close").addEventListener("click", function () { settingsDialog.close(); });
 
   var state = {
     base: null,
@@ -197,11 +232,11 @@
     );
   }
 
-  downloadSettingsButton.addEventListener("click", function () {
+  document.getElementById("btn-settings-download").addEventListener("click", function () {
     download("html-export-settings.json", settingsEnvelope());
-    setStatus("Downloaded the HTML export settings.", false);
+    settingsStatus.textContent = "Downloaded the HTML export settings.";
   });
-  uploadSettingsButton.addEventListener("click", function () {
+  document.getElementById("btn-settings-upload").addEventListener("click", function () {
     settingsFileInput.value = "";
     settingsFileInput.click();
   });
@@ -209,13 +244,14 @@
     var file = settingsFileInput.files && settingsFileInput.files[0];
     if (!file) return;
     var reader = new FileReader();
-    reader.onerror = function () { setStatus("Could not read HTML export settings.", true); };
+    reader.onerror = function () { settingsStatus.textContent = "Could not read HTML export settings."; };
     reader.onload = function () {
       try {
         applySettingsFile(String(reader.result || ""), file.name);
-        setStatus("Loaded HTML export settings from " + file.name + ".", false);
+        syncSettingsDialog();
+        settingsStatus.textContent = "Loaded HTML export settings from " + file.name + ".";
       } catch (error) {
-        setStatus("Could not load HTML export settings: " + (error && error.message ? error.message : error), true);
+        settingsStatus.textContent = "Could not load HTML export settings: " + (error && error.message ? error.message : error);
       }
     };
     reader.readAsText(file);

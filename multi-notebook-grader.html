@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Multi-notebook grading showcase</title>
+<link rel="stylesheet" href="./export-settings-dialog.css">
 <style>
   :root {
     --bg: #eef1f5;
@@ -205,6 +206,9 @@
     padding: 0;
     box-shadow: 0 24px 70px rgba(15, 25, 35, 0.28);
   }
+  dialog.settings-dialog { padding: 1rem 1.15rem; max-height: calc(100vh - 2rem); overflow: auto; }
+  .settings-dialog h2 { margin: 0 0 0.8rem; font-size: 1.15rem; }
+  .settings-dialog .row { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.5rem; margin-top: 1rem; }
   dialog::backdrop { background: rgba(20, 29, 38, 0.45); }
   .grade-form { padding: 1.2rem; }
   .grade-form h2 { margin: 0 0 0.35rem; font-size: 1.2rem; }
@@ -405,9 +409,7 @@
       </div>
       <div class="loader-actions">
         <button type="button" class="primary" id="open-selected">Open selected notebooks</button>
-        <button type="button" id="download-settings">Download settings</button>
-        <button type="button" id="upload-settings">Upload settings</button>
-        <input type="file" id="settings-file" accept="application/json,.json" hidden>
+        <button type="button" id="btn-settings" aria-haspopup="dialog">Settings</button>
       </div>
       <div class="status" id="load-status">Choose a base notebook, student submissions, and a task ranges JSON file.</div>
     </div>
@@ -429,6 +431,8 @@
     </div>
   </main>
 
+  <dialog class="settings-dialog" id="settings-dialog" aria-labelledby="settings-dialog-title"></dialog>
+  <input type="file" id="settings-file" accept="application/json,.json" hidden>
   <dialog id="grade-dialog">
     <form class="grade-form" id="grade-form" method="dialog">
       <h2>How would you grade this task?</h2>
@@ -509,6 +513,7 @@
   </div>
   <div class="toast" id="toast" hidden></div>
 
+  <script src="./export-settings-dialog.js"></script>
   <script src="./html-sanitize.js?v=jupyter-md-1"></script>
   <script src="./notebook-styles.js?v=structural-latex-css-1"></script>
   <script src="./notebook-viewer.js?v=note-anchor-settings-1"></script>
@@ -523,6 +528,6 @@
   <script src="./notebook-diff.js?v=standalone-diff-regex-1"></script>
   <script src="./multi-notebook-core.js?v=measured-output-4"></script>
   <script src="./multi-notebook-cache.js?v=decoded-neighbors-6"></script>
-  <script src="./multi-notebook-grader.js?v=note-anchor-settings-1"></script>
+  <script src="./multi-notebook-grader.js?v=grader-import-settings-1"></script>
 </body>
 </html>
