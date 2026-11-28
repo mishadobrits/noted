@@ -534,6 +534,38 @@ mark.note-hl {
   -webkit-box-decoration-break: clone;
   cursor: pointer;
 }
+/* The contained range keeps the ordinary text-height box. Its containing
+   range paints a taller band without inflating the line or moving diff rails.
+   These rules live in the always-loaded note stylesheet because note anchors
+   can intersect even when the notebook has no diff metadata. */
+mark.note-hl.note-overlap-muted{background:transparent!important}
+mark.note-hl.note-overlap-muted::before{display:none}
+mark.note-diff-container{position:relative;z-index:0;-webkit-box-decoration-break:clone;box-decoration-break:clone}
+mark.note-hl.note-diff-container,
+mark.diff-inline.note-diff-container{background-color:transparent!important}
+mark.note-diff-container::before{content:"";position:absolute;z-index:0;top:50%;right:0;bottom:auto;left:0;height:calc(1em + var(--note-overlap-expand,.18em) + var(--note-overlap-expand,.18em));transform:translateY(-50%);border-radius:2px;pointer-events:none}
+mark.note-hl.note-diff-container::before{background:var(--note-highlight)}
+mark.diff-inline.note-diff-container::before{background:var(--diff-highlight)}
+mark.note-hl.note-overlap-muted.note-diff-container::before{display:block}
+/* Adjacent fragments can snap to different device pixels at fractional text
+   widths. Overlap only their internal paint edges enough to hide that seam. */
+mark.note-diff-container.note-overlap-open-left::before{left:-.04em}
+mark.note-diff-container.note-overlap-open-right::before{right:-.04em}
+mark.note-diff-pad-left::before{left:-.16em}
+mark.note-diff-pad-right::before{right:-.16em}
+/* Each inner mark is painted above its larger containing band. Intersection
+   rectangles and internal fragment edges stay square; only truly exposed
+   anchor ends retain the ordinary rounded corners. */
+mark.note-diff-container > mark{position:relative;z-index:1}
+.note-overlap-content{position:relative;z-index:2}
+mark.note-overlap-intermediate,
+mark.note-overlap-intermediate::before{border-radius:0}
+mark.note-overlap-open-left,
+mark.note-overlap-open-left::before{border-top-left-radius:0;border-bottom-left-radius:0}
+mark.note-overlap-open-right,
+mark.note-overlap-open-right::before{border-top-right-radius:0;border-bottom-right-radius:0}
+mark.note-overlap-exposed-left::before{border-top-left-radius:2px;border-bottom-left-radius:2px}
+mark.note-overlap-exposed-right::before{border-top-right-radius:2px;border-bottom-right-radius:2px}
 /* KaTeX is rendered before formula notes are wrapped. Make that wrapper own
    the complete formula box so fractions, matrices, and other tall math receive
    highlight color across their full height instead of a text-height stripe. */
@@ -703,6 +735,10 @@ mark.note-hl {
 }
 .note-card:last-child { margin-bottom: 0; }
 .note-card-header {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: 1.7rem;
   font-family: ui-sans-serif, system-ui, sans-serif;
   font-size: 0.78rem;
   font-weight: 650;
@@ -715,6 +751,17 @@ mark.note-hl {
   background: var(--note-color, transparent);
   /* square on the left so header meets the accent bar with no white gap */
   border-radius: 0 var(--radius) 0 0;
+}
+.note-card-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.note-card-title-row-empty {
+  display: flex;
+  justify-content: flex-end;
+  min-height: 1.55rem;
+  margin: -0.25rem -0.3rem 0.1rem 0;
 }
 .note-card-body {
   white-space: normal;
@@ -752,11 +799,58 @@ mark.note-hl {
   border-radius: 3px;
 }
 .note-card-body.md-note a { color: var(--md-accent); }
-.note-card-actions { margin-top: 0.35rem; }
-.note-card-actions button {
-  font-size: 0.75rem;
-  padding: 0.15rem 0.4rem;
+.note-card-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 0.18rem;
+  margin-left: auto;
 }
+.note-card-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.08rem;
+  width: 1.65rem;
+  height: 1.55rem;
+  padding: 0;
+  border-color: rgba(0,0,0,0.2);
+  background: rgba(255,255,255,0.72);
+}
+.note-card-actions button[data-copy-note="anchors"] { width: 2.4rem; }
+.note-card-actions button:hover { background: #fff; }
+.note-action-icon {
+  width: 0.88rem;
+  height: 0.88rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.note-action-icon-anchor {
+  width: 0.78rem;
+  height: 0.78rem;
+}
+.note-clipboard-status {
+  position: fixed;
+  left: 50%;
+  bottom: 1.25rem;
+  z-index: 120;
+  max-width: min(32rem, calc(100vw - 2rem));
+  transform: translate(-50%, 0.75rem);
+  border-radius: var(--radius);
+  padding: 0.55rem 0.8rem;
+  background: #1a1a1a;
+  color: #fff;
+  font: 0.82rem/1.35 ui-sans-serif, system-ui, sans-serif;
+  box-shadow: 0 4px 18px rgba(0,0,0,0.24);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+.note-clipboard-status[data-kind="error"] { background: #8a1f11; }
+.note-clipboard-status.open { opacity: 1; transform: translate(-50%, 0); }
 .sel-bar {
   display: none;
   position: fixed;
@@ -774,7 +868,7 @@ mark.note-hl {
   max-width: min(42rem, calc(100vw - 1.5rem));
 }
 .sel-bar.open { display: flex; }
-body[data-allow-notes="false"] .sel-bar,
+body[data-allow-notes="false"] .sel-bar:not(.file-context-menu),
 body[data-allow-notes="false"] #note-modal,
 body[data-allow-notes="false"] #placement-modal,
 body[data-allow-notes="false"] #attach-pick-banner {
@@ -816,6 +910,83 @@ body[data-allow-notes="false"] #attach-pick-banner {
 .sel-action:hover > .sel-more,
 .sel-action:focus-within > .sel-more {
   display: block;
+}
+.sel-bar.context-anchor-menu .sel-action > .sel-more { display: none !important; }
+.file-context-actions {
+  display: none;
+  flex: 0 1 auto;
+  width: max-content;
+  min-width: 0;
+  max-width: calc(100vw - 3rem);
+}
+.sel-bar.file-context-menu.open {
+  display: grid;
+  grid-template-columns: minmax(0, max-content);
+  width: max-content;
+}
+.sel-bar.file-context-menu .file-context-actions { display: grid; gap: 0.4rem; }
+.file-context-separator { height: 1px; background: rgba(255,255,255,0.24); }
+.file-context-edit { justify-self: start; }
+.file-context-table {
+  display: grid;
+  grid-template-columns: repeat(5, max-content);
+  align-items: center;
+  gap: 0.35rem 0.45rem;
+  max-width: 100%;
+  overflow-x: auto;
+}
+.file-context-row {
+  display: contents;
+}
+.file-context-kind { font-size: 0.72rem; opacity: 0.76; }
+.file-context-cell {
+  display: flex;
+  justify-content: center;
+  gap: 0.35rem;
+  min-width: 0;
+}
+.file-context-cell > button {
+  flex: 0 0 auto;
+  min-width: 0;
+  padding-left: 0.5rem;
+  padding-right: 0.5rem;
+}
+.file-settings-help,
+.notes-import-modal p { color: var(--muted); margin: 0.35rem 0 0.75rem; }
+.file-settings-modal { width: min(32rem, 92vw); max-height: 88vh; overflow: auto; }
+.file-settings-list { display: grid; gap: 0.2rem; }
+.file-settings-row {
+  display: flex !important;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  margin: 0 !important;
+  min-height: 2rem;
+  color: var(--ink) !important;
+  font-size: 0.85rem !important;
+}
+.file-settings-row > input[type="checkbox"] { width: 1rem; height: 1rem; }
+.file-settings-row > span:last-child { display: inline-flex; align-items: center; gap: 0.35rem; }
+.file-settings-row input[type="number"] { width: 6rem !important; }
+.file-settings-row select { min-width: 12rem; }
+.file-settings-nested {
+  display: grid;
+  gap: 0.35rem;
+  margin-top: 0.65rem;
+  padding: 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 0.55rem;
+  background: var(--surface);
+}
+.file-settings-nested-editor {
+  display: grid;
+  gap: 0.2rem;
+  margin-top: 0.25rem;
+  padding-left: 0.65rem;
+  border-left: 2px solid var(--border);
+}
+@media (max-width: 640px) {
+  .file-context-table { gap: 0.3rem; }
 }
 /* Marker in the gap between consecutive source lines (must be <mark.note-hl>
    so layoutNoteCards / connectors find it like substring highlights).
@@ -896,6 +1067,17 @@ body.note-selection-active .between-cells-mark:not(.is-selected) {
 }
 .note-anchors-panel { margin-top: 0.65rem; }
 .note-anchors-panel[hidden] { display: none !important; }
+.note-anchors-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.note-anchors-heading button {
+  flex: 0 0 auto;
+  font-size: 0.75rem;
+  padding: 0.2rem 0.45rem;
+}
 .note-anchors-list {
   list-style: none;
   margin: 0.35rem 0 0;
@@ -934,6 +1116,12 @@ body.note-selection-active .between-cells-mark:not(.is-selected) {
   color: var(--muted);
   font-size: 0.72rem;
   margin-bottom: 0.15rem;
+}
+.note-anchors-list .anchor-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 0.3rem;
+  align-items: center;
 }
 .note-anchors-list button {
   flex: 0 0 auto;
@@ -1074,6 +1262,32 @@ body.cell-range-pick-mode .cell-row.range-pick-start .cell {
   outline-offset: 2px;
   box-shadow: 0 0 0 4px rgba(29, 78, 216, 0.2);
 }
+body.anchor-gap-pick-mode {
+  cursor: crosshair;
+}
+body.anchor-gap-pick-mode .sel-bar { display: none !important; }
+.anchor-line-gap-target {
+  position: fixed;
+  z-index: 10000;
+  height: 14px;
+  transform: translateY(-50%);
+  cursor: pointer;
+  background: transparent;
+}
+.anchor-gap-pick-preview {
+  position: fixed;
+  z-index: 10001;
+  height: 4px;
+  transform: translateY(-50%);
+  min-width: 4rem;
+  border-radius: 999px;
+  background: #d5a900;
+  box-shadow: 0 0 0 4px rgba(255, 229, 102, 0.45);
+  pointer-events: none;
+}
+.placement-modal .placement-context-option { display: none; }
+.placement-modal.context-anchor-types .placement-direction-option { display: none; }
+.placement-modal.context-anchor-types .placement-context-option { display: inline-flex; }
 
 
 .placement-modal-backdrop.open { display: flex; }
@@ -1114,8 +1328,84 @@ body.cell-range-pick-mode .cell-row.range-pick-start .cell {
   font-size: 0.9rem;
   color: var(--ink);
 }
+.placement-step-label {
+  margin: 0.65rem 0 0.35rem;
+  color: var(--ink);
+  font-size: 0.85rem;
+  font-weight: 650;
+}
 .placement-modal .note-placement-row {
   margin-top: 0;
+}
+.placement-preview {
+  margin-top: 0.65rem;
+  min-height: 2.3rem;
+}
+.between-lines-preview {
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) - 1px);
+  background: #f7f8fa;
+}
+.between-lines-preview-line {
+  display: grid;
+  grid-template-columns: 2.75rem minmax(0, 1fr);
+  min-height: 1.75rem;
+  align-items: center;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+}
+.between-lines-preview-number {
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-right: 0.65rem;
+  color: var(--muted);
+  background: #eef0f3;
+  border-right: 1px solid var(--border);
+  user-select: none;
+}
+.between-lines-preview-code {
+  overflow: hidden;
+  padding: 0 0.7rem;
+  color: var(--ink);
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+.between-lines-preview-gap {
+  position: relative;
+  height: 1.25rem;
+  background: #fff8d7;
+}
+.between-lines-preview-gap::before {
+  content: "";
+  position: absolute;
+  left: 2.75rem;
+  right: 0;
+  top: 50%;
+  height: 3px;
+  transform: translateY(-50%);
+  border-radius: 999px;
+  background: #d5a900;
+}
+.between-lines-preview-gap span {
+  position: absolute;
+  z-index: 1;
+  right: 0.55rem;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 0.05rem 0.35rem;
+  border-radius: 999px;
+  color: #5f4b00;
+  background: #fff8d7;
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+.between-lines-preview-summary {
+  margin: 0.45rem 0 0;
+  color: var(--muted);
+  font-size: 0.8rem;
 }
 
 /* Unified notebook diff: run stripes + whole-cell backgrounds (no −/+ glyphs) */
@@ -1291,7 +1581,11 @@ pre.source.diff-lined code {
 }
 .cell.diff-nav-flash,
 .diff-stripe-run.diff-nav-flash,
-mark.diff-inline.diff-nav-flash {
+mark.diff-inline.diff-nav-flash,
+.tex-math-diff.diff-nav-flash,
+.markdown-diff-side.diff-nav-flash,
+.markdown-diff-list-item-old.diff-nav-flash,
+.markdown-diff-list-item-new.diff-nav-flash {
   outline: 2px solid var(--diff-add-ink);
   outline-offset: 2px;
 }
@@ -1334,6 +1628,18 @@ mark.diff-inline.diff-nav-flash {
 .diff-inline-del *{color:#8a1f11!important}
 .diff-inline-add{background:#c8e6c9!important;color:#0d6b2f!important}
 .diff-inline-add *{color:#0d6b2f!important}
+mark.diff-inline mark.note-hl{pointer-events:auto}
+.noted-latex-diff-del,.noted-latex-diff-add{border-radius:2px;padding:0 .04em}
+.noted-latex-diff-del{background:#ffcdd2!important;color:#8a1f11!important;text-decoration:none}
+.noted-latex-diff-del *{color:#8a1f11!important}
+.noted-latex-diff-add{background:#c8e6c9!important;color:#0d6b2f!important}
+.noted-latex-diff-add *{color:#0d6b2f!important}
+.noted-latex-diff-container{background:transparent!important;text-decoration:none!important;padding:0}
+.noted-latex-diff-container .noted-latex-diff-keep,.noted-latex-diff-container .noted-latex-diff-keep *{color:var(--ink,#1a1a1a)!important}
+.noted-latex-diff-container .noted-latex-diff-keep .noted-latex-diff-del,.noted-latex-diff-container .noted-latex-diff-keep .noted-latex-diff-del *{color:#8a1f11!important}
+.noted-latex-diff-container .noted-latex-diff-keep .noted-latex-diff-add,.noted-latex-diff-container .noted-latex-diff-keep .noted-latex-diff-add *{color:#0d6b2f!important}
+.tex-math-diff{white-space:normal}
+.latex-diff-additions-head{display:none!important}
 .markdown-diff-toolbar{display:flex;align-items:center;justify-content:flex-end;gap:.45rem;margin:0 20px .25rem 0;min-height:1.75rem}
 .markdown-diff-toggle{font:600 .72rem/1.2 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;padding:.28rem .5rem;border:1px solid var(--border);border-radius:.3rem;background:#fff;color:var(--ink);cursor:pointer}
 .markdown-diff-toggle:hover{background:#f4f4f4}
@@ -1355,6 +1661,10 @@ mark.diff-inline.diff-nav-flash {
 .cell-md-diff.markdown-source-open .markdown-diff-toggle{background:#1a1a1a;color:#fff;border-color:#1a1a1a}
 body.diff-mode-additions .markdown-diff-old{display:none}
 body.diff-mode-additions mark.diff-inline-del,body.diff-mode-additions .markdown-diff-list-item-old{display:none}
+body.diff-mode-additions .noted-latex-diff-del{display:none}
+body.diff-mode-additions .tex-math-diff[data-latex-diff-additions-tex]>.latex-diff-decorated{display:none!important}
+body.diff-mode-additions .tex-math-diff[data-latex-diff-additions-tex]>.latex-diff-additions-head.katex{display:inline!important}
+body.diff-mode-additions .tex-math-diff[data-latex-diff-additions-tex]>.latex-diff-additions-head.katex-display{display:block!important}
 body.diff-mode-off .markdown-diff-rendered-view{display:none}
 body.diff-mode-off .markdown-diff-head-view{display:block}
 body.diff-mode-off .cell-md-diff.markdown-source-open .markdown-diff-head-view{display:none}

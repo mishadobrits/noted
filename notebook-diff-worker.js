@@ -8,14 +8,15 @@
 
   importScripts(
     "./html-sanitize.js?v=jupyter-md-1",
-    "./notebook-styles.js?v=standalone-diff-regex-css-1",
-    "./notebook-viewer.js?v=standalone-diff-regex-1",
+    "./notebook-styles.js?v=structural-latex-css-1",
+    "./notebook-viewer.js?v=note-anchor-settings-1",
     "./notebook-diff-mode.js?v=standalone-diff-regex-1",
     "./marked.umd.js?v=marked-17.0.6",
     "./marked-bundle.js?v=marked-17.0.6",
     "./jsdiff.min.js?v=jsdiff-9.0.0",
     "./jupyter-remove-math.js?v=jupyter-removemath-1",
-    "./ipynb-to-html.js?v=standalone-diff-regex-1",
+    "./latex-diff.js?v=structural-latex-3",
+    "./ipynb-to-html.js?v=note-anchor-settings-1",
     "./notebook-diff.js?v=standalone-diff-regex-1"
   );
 
@@ -65,16 +66,22 @@
     html: IpynbToHtml.convertNotebookToHtml(merged.notebook, {
       title: baseStem + " → " + headStem,
       sourceName: (payload.baseName || "base.ipynb") + " → " + (payload.headName || "head.ipynb"),
+      baseNotebook: payload.baseNb,
+      baseSourceName: payload.baseName || "base.ipynb",
       exportNotebook: payload.headNb,
       exportSourceName: payload.headName || "head.ipynb",
       noteStorageKey: payload.headName || "head.ipynb",
       notes: notes,
       allowNotes: !payload.readonlyNotes,
+      allowNoteAnchors: payload.allowNoteAnchors !== false,
       hideTallOutputs: payload.hideTallOutputs,
+      compactHtml: payload.compactHtml !== false,
       notesHorizontalGap: payload.notesHorizontalGap,
       noteConnectorThickness: payload.noteConnectorThickness,
       noteFocusHighlighting: payload.noteFocusHighlighting === true,
       autoColorNotes: payload.autoColorNotes === true,
+      showNoteCopyButtons: payload.showNoteCopyButtons !== false,
+      defaultDownloadSettings: payload.defaultDownloadSettings,
       diffInitialMode: "filtered",
       diffIgnoreDeletionPatterns: payload.ignoreDeletionPatterns || [],
       diffIgnoreAdditionPatterns: payload.ignoreAdditionPatterns || [],

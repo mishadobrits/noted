@@ -11,6 +11,7 @@ Usage:
     python ipynb-to-html.py notebook.ipynb --notes notes.json
     python ipynb-to-html.py notebook.ipynb --readonly-notes
     python ipynb-to-html.py notebook.ipynb --no-hide-tall-outputs
+    python ipynb-to-html.py notebook.ipynb --no-compact-html
 
 Requires Node.js on PATH (``node``). See ``ipynb-to-html.js`` for the notes schema
 and interactive HTML behavior. Open ``viewer.html`` to pick one notebook.
@@ -107,6 +108,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=True,
         help="Collapse outputs taller than the screen (default: on)",
     )
+    p.add_argument(
+        "--compact-html",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Deduplicate large notebook payloads in exported HTML (default: on)",
+    )
     args = p.parse_args(argv)
     if args.notebook is None and args.settings is None:
         p.error("notebook or --settings is required")
@@ -155,6 +162,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.diff_initial_mode is not None:
         cmd.extend(["--diff-initial-mode", args.diff_initial_mode])
     cmd.append("--hide-tall-outputs" if args.hide_tall_outputs else "--no-hide-tall-outputs")
+    if args.compact_html is not None:
+        cmd.append("--compact-html" if args.compact_html else "--no-compact-html")
 
     try:
         proc = subprocess.run(cmd, check=False)

@@ -76,6 +76,10 @@ async function makeHtmlSelfContained(html) {
   state.noteConnectorThickness = normalizeNoteConnectorThickness(state.noteConnectorThickness);
   state.noteFocusHighlighting = state.noteFocusHighlighting === true;
   state.autoColorNotes = state.autoColorNotes === true;
+  state.showNoteCopyButtons = state.showNoteCopyButtons !== false;
+  state.allowNoteAnchors = state.allowNoteAnchors !== false;
+  state.baseNotebook = state.baseNotebook || null;
+  state.baseSourceName = state.baseSourceName || null;
   if (document.documentElement.style && document.documentElement.style.setProperty) {
     document.documentElement.style.setProperty("--notes-horizontal-gap", state.notesHorizontalGap + "rem");
     document.documentElement.style.setProperty("--note-connector-thickness", state.noteConnectorThickness + "rem");
@@ -146,20 +150,40 @@ async function makeHtmlSelfContained(html) {
   }
 
 
-  function generateCellId() {
-    var s = "";
-    var hex = "0123456789abcdef";
-    for (var i = 0; i < 8; i++) s += hex.charAt((Math.random() * 16) | 0);
-    return s;
+  function cellIdHash(value) {
+    var h = 0x811c9dc5;
+    value = String(value == null ? "" : value);
+    for (var i = 0; i < value.length; i++) {
+      h ^= value.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    return ("00000000" + (h >>> 0).toString(16)).slice(-8);
+  }
+
+  function generateCellId(cell, index, salt) {
+    cell = cell || {};
+    const source = Array.isArray(cell.source)
+      ? cell.source.join("")
+      : String(cell.source == null ? "" : cell.source);
+    return cellIdHash(
+      String(cell.cell_type || "") + "\0" + source + "\0" +
+      String(index == null ? 0 : index) + "\0" + String(salt || 0)
+    );
   }
 
   function ensureNotebookCellIds() {
     const cells = (state.notebook && state.notebook.cells) || [];
     const seen = Object.create(null);
+    const reserved = Object.create(null);
+    for (let i = 0; i < cells.length; i++) {
+      const existing = cells[i] && typeof cells[i].id === "string" ? cells[i].id.trim() : "";
+      if (existing) reserved[existing] = true;
+    }
     for (let i = 0; i < cells.length; i++) {
       let id = cells[i] && typeof cells[i].id === "string" ? cells[i].id.trim() : "";
       if (!id || seen[id]) {
-        do { id = generateCellId(); } while (seen[id]);
+        let salt = 0;
+        do { id = generateCellId(cells[i], i, salt++); } while (seen[id] || reserved[id]);
         cells[i].id = id;
       }
       seen[id] = true;
@@ -877,6 +901,117 @@ async function makeHtmlSelfContained(html) {
     return scrubLegacyCellKeys(o);
   }
 
+  const NOTE_CLIPBOARD_FORMAT = "noted-note";
+  const NOTE_CLIPBOARD_VERSION = 1;
+
+  function clipboardCellSignature(cell) {
+    if (!cell) return "";
+    const source = Array.isArray(cell.source) ? cell.source.join("") : String(cell.source || "");
+    const input = String(cell.cell_type || "") + "\0" + source;
+    let hash = 2166136261;
+    for (let i = 0; i < input.length; i++) {
+      hash ^= input.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(16).padStart(8, "0");
+  }
+
+  function clipboardCellLocator(cellId) {
+    const cells = (notebookForExport() && notebookForExport().cells) || [];
+    const wanted = String(cellId == null ? "" : cellId);
+    for (let i = 0; i < cells.length; i++) {
+      if (cells[i] && String(cells[i].id) === wanted) {
+        return { index: i, signature: clipboardCellSignature(cells[i]) };
+      }
+    }
+    return null;
+  }
+
+  function addClipboardAnchorLocators(anchor) {
+    if (!anchor || anchor.target === "note") return anchor;
+    if (anchor.target === "cell_range") {
+      anchor._clipboard_start_cell = clipboardCellLocator(anchor.start_cell_id);
+      anchor._clipboard_end_cell = clipboardCellLocator(anchor.end_cell_id);
+    } else {
+      anchor._clipboard_cell = clipboardCellLocator(anchor.cell_id);
+    }
+    return anchor;
+  }
+
+  function resolveClipboardCellId(cellId, locator) {
+    if (cellId != null && cellId !== "" &&
+        (cellIndexById(cellId) >= 0 || exportCellById(cellId))) return String(cellId);
+    if (!locator || !Number.isInteger(locator.index) || typeof locator.signature !== "string") return cellId;
+    const cells = (notebookForExport() && notebookForExport().cells) || [];
+    const indexed = cells[locator.index];
+    if (indexed && clipboardCellSignature(indexed) === locator.signature) return String(indexed.id);
+    const matches = cells.filter(function (cell) { return clipboardCellSignature(cell) === locator.signature; });
+    return matches.length === 1 ? String(matches[0].id) : cellId;
+  }
+
+  function restoreClipboardAnchorLocations(note) {
+    const copy = JSON.parse(JSON.stringify(note || {}));
+    (copy.anchors || []).forEach(function (anchor) {
+      if (!anchor || anchor.target === "note") return;
+      if (anchor.target === "cell_range") {
+        anchor.start_cell_id = resolveClipboardCellId(anchor.start_cell_id, anchor._clipboard_start_cell);
+        anchor.end_cell_id = resolveClipboardCellId(anchor.end_cell_id, anchor._clipboard_end_cell);
+        delete anchor._clipboard_start_cell;
+        delete anchor._clipboard_end_cell;
+      } else {
+        anchor.cell_id = resolveClipboardCellId(anchor.cell_id, anchor._clipboard_cell);
+        delete anchor._clipboard_cell;
+      }
+    });
+    return copy;
+  }
+
+  function clipboardAnchorIsPasteable(anchor) {
+    if (!anchor) return false;
+    if (anchor.target === "note") {
+      if (!state.allowNoteAnchors) return false;
+      return notes().some(function (note) { return String(note.note_id) === String(anchor.parent_note_id); });
+    }
+    if (anchor.target === "cell_range") {
+      return cellIndexById(anchor.start_cell_id) >= 0 && cellIndexById(anchor.end_cell_id) >= 0;
+    }
+    return cellIndexById(anchor.cell_id) >= 0;
+  }
+
+  function noteClipboardPayload(n, includeAnchors) {
+    const note = noteToExportObj(n);
+    if (!includeAnchors) delete note.anchors;
+    else (note.anchors || []).forEach(addClipboardAnchorLocators);
+    return {
+      format: NOTE_CLIPBOARD_FORMAT,
+      version: NOTE_CLIPBOARD_VERSION,
+      anchors_included: !!includeAnchors,
+      note: note
+    };
+  }
+
+  function serializeNoteClipboard(n, includeAnchors) {
+    return JSON.stringify(noteClipboardPayload(n, includeAnchors), null, 2);
+  }
+
+  function parseNoteClipboardText(text) {
+    let payload;
+    try { payload = JSON.parse(String(text || "").trim()); }
+    catch (_error) { return null; }
+    if (!payload || payload.format !== NOTE_CLIPBOARD_FORMAT || payload.version !== NOTE_CLIPBOARD_VERSION ||
+        !payload.note || typeof payload.note !== "object" || Array.isArray(payload.note)) return null;
+    const note = payload.note;
+    if (note.header != null && typeof note.header !== "string") return null;
+    if (note.comment != null && typeof note.comment !== "string") return null;
+    if (note.color != null && typeof note.color !== "string") return null;
+    if (note.opacity != null && !Number.isFinite(Number(note.opacity))) return null;
+    if (note.anchors != null && !Array.isArray(note.anchors)) return null;
+    return {
+      anchorsIncluded: payload.anchors_included === true && Array.isArray(note.anchors),
+      note: note
+    };
+  }
+
   function notesForExport() {
     resolveNotesCellIds(notes());
     // Replace in-memory notes so stale numeric `cell` cannot linger after Object.assign upgrades
@@ -977,18 +1112,27 @@ async function makeHtmlSelfContained(html) {
     return nb;
   }
 
-  function downloadIpynb() {
-    const nb = JSON.parse(JSON.stringify(notebookForExport()));
+  function downloadIpynb(side) {
+    const useBase = side === "base" && state.baseNotebook;
+    const sourceNotebook = useBase ? state.baseNotebook : notebookForExport();
+    const nb = JSON.parse(JSON.stringify(sourceNotebook));
     stripStoredNotes(nb);
-    const exportName = state.exportSourceName || state.sourceName || "notebook.ipynb";
+    const exportName = useBase
+      ? (state.baseSourceName || "base.ipynb")
+      : (state.exportSourceName || state.sourceName || "notebook.ipynb");
     const name = /\.ipynb$/i.test(exportName) ? exportName : exportName.replace(/\.html$/i, "") + ".ipynb";
     downloadBlob(name, JSON.stringify(nb, null, 1), "application/x-ipynb+json");
   }
 
-  function buildBootstrapPayload() {
+  function buildBootstrapPayload(exportSettings) {
+    exportSettings = exportSettings || {};
     notesForExport();
     const nb = JSON.parse(JSON.stringify(state.notebook));
     stripStoredNotes(nb);
+    const baseNotebook = state.baseNotebook
+      ? JSON.parse(JSON.stringify(state.baseNotebook))
+      : null;
+    if (baseNotebook) stripStoredNotes(baseNotebook);
     const exportNotebook = JSON.parse(JSON.stringify(notebookForExport()));
     stripStoredNotes(exportNotebook);
     const notesState = notes().map(function (n, i) {
@@ -998,11 +1142,16 @@ async function makeHtmlSelfContained(html) {
     const diffMode = document.body.getAttribute("data-diff-mode") || state.diffInitialMode || "filtered";
     return {
       notebook: nb,
+      baseNotebook: baseNotebook,
+      baseSourceName: state.baseSourceName,
       exportNotebook: exportNotebook,
       exportSourceName: state.exportSourceName,
       noteStorageKey: state.noteStorageKey,
       notes: notesState,
-      allowNotes: !notesLocked,
+      allowNotes: exportSettings.allowNotes == null ? !notesLocked : exportSettings.allowNotes !== false,
+      allowNoteAnchors: exportSettings.allowNoteAnchors == null
+        ? state.allowNoteAnchors !== false
+        : exportSettings.allowNoteAnchors !== false,
       sourceName: state.sourceName,
       diffHasFilteredVariant: state.diffHasFilteredVariant,
       diffInitialMode: diffMode,
@@ -1015,11 +1164,16 @@ async function makeHtmlSelfContained(html) {
       diffIgnoreAdditionPatterns: Array.isArray(state.diffIgnoreAdditionPatterns)
         ? state.diffIgnoreAdditionPatterns.slice()
         : [],
-      hideTallOutputs: state.hideTallOutputs !== false,
-      notesHorizontalGap: normalizeNotesHorizontalGap(state.notesHorizontalGap),
-      noteConnectorThickness: normalizeNoteConnectorThickness(state.noteConnectorThickness),
-      noteFocusHighlighting: state.noteFocusHighlighting === true,
-      autoColorNotes: state.autoColorNotes === true,
+      hideTallOutputs: exportSettings.hideTallOutputs == null ? state.hideTallOutputs !== false : exportSettings.hideTallOutputs !== false,
+      notesHorizontalGap: normalizeNotesHorizontalGap(exportSettings.notesHorizontalGap == null ? state.notesHorizontalGap : exportSettings.notesHorizontalGap),
+      noteConnectorThickness: normalizeNoteConnectorThickness(exportSettings.noteConnectorThickness == null ? state.noteConnectorThickness : exportSettings.noteConnectorThickness),
+      noteFocusHighlighting: exportSettings.noteFocusHighlighting == null ? state.noteFocusHighlighting === true : exportSettings.noteFocusHighlighting === true,
+      autoColorNotes: exportSettings.autoColorNotes == null ? state.autoColorNotes === true : exportSettings.autoColorNotes === true,
+      showNoteCopyButtons: exportSettings.showNoteCopyButtons == null ? state.showNoteCopyButtons !== false : exportSettings.showNoteCopyButtons !== false,
+      defaultDownloadSettings: exportSettings.defaultDownloadSettings === "same"
+        ? "same"
+        : JSON.parse(JSON.stringify(exportSettings.defaultDownloadSettings || "same")),
+      compactHtml: true,
       cellMarkdownHtml: state.cellMarkdownHtml || {},
       cellProjections: state.cellProjections || {}
     };
@@ -1056,13 +1210,341 @@ async function makeHtmlSelfContained(html) {
     return html.slice(0, idx) + marker + bootstrapJson + ";" + html.slice(after);
   }
 
+  const HTML_EXPORT_SETTINGS_KEY = "noted::html-export-settings::v1";
+  const HTML_EXPORT_SETTINGS_PROFILE_PREFIX = "noted::html-export-settings::v2::";
+  const hasEmbeddedDefaultDownloadSettings = Object.prototype.hasOwnProperty.call(
+    state,
+    "defaultDownloadSettings"
+  );
+
+  function pageHtmlExportSettings() {
+    return {
+      hideTallOutputs: state.hideTallOutputs !== false,
+      allowNotes: !notesLocked,
+      allowNoteAnchors: state.allowNoteAnchors !== false,
+      noteFocusHighlighting: state.noteFocusHighlighting === true,
+      autoColorNotes: state.autoColorNotes === true,
+      showNoteCopyButtons: state.showNoteCopyButtons !== false,
+      notesHorizontalGap: normalizeNotesHorizontalGap(state.notesHorizontalGap),
+      noteConnectorThickness: normalizeNoteConnectorThickness(state.noteConnectorThickness),
+      defaultDownloadSettings: "same"
+    };
+  }
+
+  const HTML_EXPORT_SETTING_KEYS = [
+    "compactHtml", "hideTallOutputs", "includeNotes", "allowNotes", "allowNoteAnchors",
+    "noteFocusHighlighting", "autoColorNotes", "showNoteCopyButtons",
+    "notesHorizontalGap", "noteConnectorThickness", "defaultDownloadSettings"
+  ];
+
+  function normalizeHtmlExportSettings(parsed, defaults, path, seen) {
+    defaults = defaults || pageHtmlExportSettings();
+    path = path || "settings";
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(path + " must be an object");
+    }
+    seen = seen || [];
+    if (seen.indexOf(parsed) >= 0) throw new Error(path + " must not contain a cycle");
+    const nextSeen = seen.concat([parsed]);
+    function has(key) { return Object.prototype.hasOwnProperty.call(parsed, key); }
+    const result = {
+      hideTallOutputs: has("hideTallOutputs") ? parsed.hideTallOutputs !== false : defaults.hideTallOutputs,
+      allowNotes: has("allowNotes") ? parsed.allowNotes !== false : defaults.allowNotes,
+      allowNoteAnchors: has("allowNoteAnchors") ? parsed.allowNoteAnchors !== false : defaults.allowNoteAnchors,
+      noteFocusHighlighting: has("noteFocusHighlighting") ? parsed.noteFocusHighlighting === true : defaults.noteFocusHighlighting,
+      autoColorNotes: has("autoColorNotes") ? parsed.autoColorNotes === true : defaults.autoColorNotes,
+      showNoteCopyButtons: has("showNoteCopyButtons") ? parsed.showNoteCopyButtons !== false : defaults.showNoteCopyButtons,
+      notesHorizontalGap: has("notesHorizontalGap") ? normalizeNotesHorizontalGap(parsed.notesHorizontalGap) : defaults.notesHorizontalGap,
+      noteConnectorThickness: has("noteConnectorThickness") ? normalizeNoteConnectorThickness(parsed.noteConnectorThickness) : defaults.noteConnectorThickness
+    };
+    const nested = has("defaultDownloadSettings") ? parsed.defaultDownloadSettings : "same";
+    if (nested == null || nested === "same") {
+      result.defaultDownloadSettings = "same";
+    } else if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+      result.defaultDownloadSettings = normalizeHtmlExportSettings(
+        nested,
+        result,
+        path + ".defaultDownloadSettings",
+        nextSeen
+      );
+    } else {
+      throw new Error(path + '.defaultDownloadSettings must be "same" or an object');
+    }
+    return result;
+  }
+
+  function defaultHtmlExportSettings() {
+    const pageSettings = pageHtmlExportSettings();
+    if (!hasEmbeddedDefaultDownloadSettings || state.defaultDownloadSettings == null ||
+        state.defaultDownloadSettings === "same") {
+      return pageSettings;
+    }
+    try {
+      return normalizeHtmlExportSettings(
+        state.defaultDownloadSettings,
+        pageSettings,
+        "defaultDownloadSettings"
+      );
+    } catch (error) {
+      return pageSettings;
+    }
+  }
+
+  function htmlExportSettingsProfile(settings) {
+    return JSON.stringify(settings);
+  }
+
+  function htmlExportSettingsProfileKey(profile) {
+    let hash = 2166136261;
+    for (let i = 0; i < profile.length; i++) {
+      hash ^= profile.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return HTML_EXPORT_SETTINGS_PROFILE_PREFIX + (hash >>> 0).toString(16);
+  }
+
+  function readHtmlExportSettings() {
+    const defaults = defaultHtmlExportSettings();
+    try {
+      if (!hasEmbeddedDefaultDownloadSettings) {
+        const legacy = JSON.parse(storageGet(HTML_EXPORT_SETTINGS_KEY) || "null");
+        return legacy ? normalizeHtmlExportSettings(legacy, defaults) : defaults;
+      }
+      const profile = htmlExportSettingsProfile(defaults);
+      const parsed = JSON.parse(storageGet(htmlExportSettingsProfileKey(profile)) || "null");
+      if (!parsed || parsed.profile !== profile || !parsed.settings) return defaults;
+      return normalizeHtmlExportSettings(parsed.settings, defaults);
+    } catch (error) {
+      return defaults;
+    }
+  }
+
+  function writeHtmlExportSettings(settings) {
+    const defaults = defaultHtmlExportSettings();
+    const normalized = normalizeHtmlExportSettings(settings, defaults);
+    if (!hasEmbeddedDefaultDownloadSettings) {
+      storageSet(HTML_EXPORT_SETTINGS_KEY, JSON.stringify(normalized));
+      return;
+    }
+    const profile = htmlExportSettingsProfile(defaults);
+    storageSet(htmlExportSettingsProfileKey(profile), JSON.stringify({
+      profile: profile,
+      settings: normalized
+    }));
+  }
+
+  function downloadHtmlExportSettings() {
+    htmlExportSettings = readHtmlExportSettings();
+    downloadBlob("html-export-settings.json", JSON.stringify({
+      format: "noted-html-export-settings",
+      version: 1,
+      settings: htmlExportSettings
+    }, null, 2), "application/json");
+  }
+
+  function applyHtmlExportSettingsFile(text, label) {
+    const parsed = JSON.parse(String(text || ""));
+    const source = parsed && parsed.format === "noted-html-export-settings"
+      ? parsed.settings
+      : parsed;
+    if (!source || typeof source !== "object" || Array.isArray(source) ||
+        !HTML_EXPORT_SETTING_KEYS.some(function (key) {
+          return Object.prototype.hasOwnProperty.call(source, key);
+        })) {
+      throw new Error((label || "File") + " does not contain HTML export settings.");
+    }
+    htmlExportSettings = normalizeHtmlExportSettings(
+      source,
+      defaultHtmlExportSettings(),
+      (label || "File") + ".settings"
+    );
+    writeHtmlExportSettings(htmlExportSettings);
+    if (htmlSettingsBackdrop) syncHtmlSettingsDialog();
+  }
+
+  function uploadHtmlExportSettings() {
+    let input = document.getElementById("html-settings-file-input");
+    if (!input) {
+      input = document.createElement("input");
+      input.type = "file";
+      input.id = "html-settings-file-input";
+      input.accept = "application/json,.json";
+      input.hidden = true;
+      document.body.appendChild(input);
+      input.addEventListener("change", function () {
+        const file = input.files && input.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onerror = function () { alert("Could not read HTML export settings."); };
+        reader.onload = function () {
+          try {
+            applyHtmlExportSettingsFile(String(reader.result || ""), file.name);
+          } catch (error) {
+            alert("Could not load HTML export settings: " + (error && error.message ? error.message : error));
+          }
+        };
+        reader.readAsText(file);
+      });
+    }
+    input.value = "";
+    input.click();
+  }
+
+  let htmlExportSettings = readHtmlExportSettings();
+  let htmlSettingsBackdrop = null;
+
+  function htmlSettingRow(label, input) {
+    const row = document.createElement("label");
+    row.className = "file-settings-row";
+    const text = document.createElement("span");
+    text.textContent = label;
+    row.appendChild(text);
+    row.appendChild(input);
+    return row;
+  }
+
+  function renderHtmlSettingsEditor(container, settings, onChange) {
+    container.innerHTML = "";
+    function changed() {
+      onChange();
+    }
+    function checkbox(key, label) {
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.checked = settings[key] !== false;
+      input.addEventListener("change", function () {
+        settings[key] = input.checked;
+        changed();
+      });
+      container.appendChild(htmlSettingRow(label, input));
+    }
+    checkbox("hideTallOutputs", "Hide tall outputs initially");
+    checkbox("allowNotes", "Allow editing notes");
+    checkbox("allowNoteAnchors", "Allow anchors on notes");
+    checkbox("showNoteCopyButtons", "Show copy buttons on notes");
+    checkbox("noteFocusHighlighting", "Highlight notes on hover and click");
+    checkbox("autoColorNotes", "Automatically color new notes");
+    function numberInput(key, label, min, max, step) {
+      const wrap = document.createElement("span");
+      wrap.className = "file-settings-number";
+      const input = document.createElement("input");
+      input.type = "number";
+      input.min = String(min);
+      input.max = String(max);
+      input.step = String(step);
+      input.value = String(settings[key]);
+      const unit = document.createElement("span");
+      unit.textContent = "rem";
+      wrap.appendChild(input);
+      wrap.appendChild(unit);
+      input.addEventListener("change", function () {
+        settings[key] = key === "notesHorizontalGap"
+          ? normalizeNotesHorizontalGap(input.value)
+          : normalizeNoteConnectorThickness(input.value);
+        input.value = String(settings[key]);
+        changed();
+      });
+      container.appendChild(htmlSettingRow(label, wrap));
+    }
+    numberInput("notesHorizontalGap", "Note-column spacing", 0.5, 8, 0.125);
+    numberInput("noteConnectorThickness", "Connector and range-line thickness", 0.0625, 0.5, 0.015625);
+
+    const nested = document.createElement("div");
+    nested.className = "file-settings-nested";
+    const heading = document.createElement("strong");
+    heading.textContent = "Defaults for downloads made from exported HTML";
+    nested.appendChild(heading);
+    const select = document.createElement("select");
+    select.setAttribute("aria-label", heading.textContent);
+    select.innerHTML = '<option value="same">Same as these settings</option><option value="custom">Custom</option>';
+    select.value = settings.defaultDownloadSettings === "same" ? "same" : "custom";
+    nested.appendChild(htmlSettingRow("Mode", select));
+    select.addEventListener("change", function () {
+      settings.defaultDownloadSettings = select.value === "same"
+        ? "same"
+        : normalizeHtmlExportSettings({}, settings);
+      changed();
+      renderHtmlSettingsEditor(container, settings, onChange);
+    });
+    if (settings.defaultDownloadSettings !== "same") {
+      const child = document.createElement("div");
+      child.className = "file-settings-nested-editor";
+      nested.appendChild(child);
+      renderHtmlSettingsEditor(child, settings.defaultDownloadSettings, onChange);
+    }
+    container.appendChild(nested);
+  }
+
+  function ensureHtmlSettingsDialog() {
+    if (htmlSettingsBackdrop) return htmlSettingsBackdrop;
+    const backdrop = document.createElement("div");
+    backdrop.className = "modal-backdrop file-settings-backdrop";
+    backdrop.setAttribute("role", "dialog");
+    backdrop.setAttribute("aria-modal", "true");
+    backdrop.innerHTML =
+      '<div class="modal file-settings-modal">' +
+      '<h2>HTML export settings</h2>' +
+      '<p class="file-settings-help">Saved automatically and used for future HTML downloads.</p>' +
+      '<div class="file-settings-list"></div>' +
+      '<div class="actions"><button type="button" data-settings-reset>Reset defaults</button><button type="button" class="primary" data-settings-close>Set</button></div>' +
+      '</div>';
+    backdrop.querySelector("[data-settings-close]").addEventListener("click", function () {
+      backdrop.classList.remove("open");
+    });
+    backdrop.querySelector("[data-settings-reset]").addEventListener("click", function () {
+      htmlExportSettings = defaultHtmlExportSettings();
+      writeHtmlExportSettings(htmlExportSettings);
+      syncHtmlSettingsDialog();
+    });
+    backdrop.addEventListener("click", function (event) {
+      if (event.target === backdrop) backdrop.classList.remove("open");
+    });
+    document.body.appendChild(backdrop);
+    htmlSettingsBackdrop = backdrop;
+    return backdrop;
+  }
+
+  function syncHtmlSettingsDialog() {
+    const backdrop = ensureHtmlSettingsDialog();
+    renderHtmlSettingsEditor(backdrop.querySelector(".file-settings-list"), htmlExportSettings, function () {
+      writeHtmlExportSettings(htmlExportSettings);
+    });
+  }
+
+  function requestHostFileAction(action, detail) {
+    const message = Object.assign({ type: "noted:file-action", action: action }, detail || {});
+    try {
+      if (window.parent !== window && window.parent.NotedFileActions &&
+          typeof window.parent.NotedFileActions.handle === "function") {
+        return window.parent.NotedFileActions.handle(message, window) !== false;
+      }
+    } catch (error) {}
+    if (window.parent !== window) {
+      window.parent.postMessage(message, "*");
+      return true;
+    }
+    return false;
+  }
+
+  function openHtmlExportSettings() {
+    if (requestHostFileAction("html-settings")) return;
+    htmlExportSettings = readHtmlExportSettings();
+    syncHtmlSettingsDialog();
+    const backdrop = ensureHtmlSettingsDialog();
+    backdrop.classList.add("open");
+    const first = backdrop.querySelector("input");
+    if (first) first.focus();
+  }
+
   async function downloadAsHtml() {
     try {
       // Persist current notes into state before snapshot
       state.notes = notes().map(function (n, i) {
         return normalizeNote(n, n.note_id != null ? n.note_id : i);
       });
-      const bootstrapJson = escapeBootstrapJson(buildBootstrapPayload());
+      htmlExportSettings = readHtmlExportSettings();
+      const bootstrapPayload = buildBootstrapPayload(htmlExportSettings);
+      const bootstrapJson = escapeBootstrapJson(bootstrapPayload);
       // Close transient UI in the snapshot
       const backdrop = document.getElementById("note-modal");
       const sel = document.getElementById("sel-bar");
@@ -1072,11 +1554,17 @@ async function makeHtmlSelfContained(html) {
       if (backdrop) backdrop.classList.remove("open");
       if (sel) sel.classList.remove("open");
       selectNote(null);
-      let html = "<!DOCTYPE html>\n" + document.documentElement.outerHTML;
+      let html;
+      if (window.__IPYNB_TO_HTML_COMPACT_API__ &&
+          typeof window.__IPYNB_TO_HTML_COMPACT_API__.snapshot === "function") {
+        html = window.__IPYNB_TO_HTML_COMPACT_API__.snapshot(bootstrapPayload);
+      } else {
+        html = "<!DOCTYPE html>\n" + document.documentElement.outerHTML;
+        html = replaceEmbeddedBootstrap(html, bootstrapJson);
+      }
       if (hadModal && backdrop) backdrop.classList.add("open");
       if (hadSel && sel) sel.classList.add("open");
       if (hadSelectedNoteId != null) selectNote(hadSelectedNoteId);
-      html = replaceEmbeddedBootstrap(html, bootstrapJson);
       html = await makeHtmlSelfContained(html);
       const name = (state.sourceName || "notebook").replace(/\.ipynb$/i, "") + ".html";
       downloadBlob(name, html, "text/html;charset=utf-8");
@@ -1136,16 +1624,91 @@ async function makeHtmlSelfContained(html) {
     return parsed;
   }
 
-  function applyLoadedNotes(parsed) {
+  let notesImportBackdrop = null;
+
+  function notesImportChoice(currentCount, incomingCount, label) {
+    if (!currentCount) return Promise.resolve("replace");
+    if (!notesImportBackdrop) {
+      notesImportBackdrop = document.createElement("div");
+      notesImportBackdrop.className = "modal-backdrop notes-import-backdrop";
+      notesImportBackdrop.setAttribute("role", "dialog");
+      notesImportBackdrop.setAttribute("aria-modal", "true");
+      notesImportBackdrop.innerHTML =
+        '<div class="modal notes-import-modal">' +
+        '<h2>Import notes</h2>' +
+        '<p data-notes-import-file></p>' +
+        '<p data-notes-import-counts></p>' +
+        '<div class="actions">' +
+        '<button type="button" data-notes-choice="cancel">Cancel</button>' +
+        '<button type="button" data-notes-choice="replace">Replace existing</button>' +
+        '<button type="button" class="primary" data-notes-choice="add">Add to existing</button>' +
+        '</div></div>';
+      document.body.appendChild(notesImportBackdrop);
+    }
+    const fileLine = notesImportBackdrop.querySelector("[data-notes-import-file]");
+    const countsLine = notesImportBackdrop.querySelector("[data-notes-import-counts]");
+    fileLine.textContent = (label ? "\u201c" + label + "\u201d" : "The selected file") +
+      " contains " + incomingCount + (incomingCount === 1 ? " note." : " notes.");
+    countsLine.textContent = "This notebook already has " + currentCount +
+      (currentCount === 1 ? " note." : " notes.");
+    notesImportBackdrop.classList.add("open");
+    return new Promise(function (resolve) {
+      function finish(choice) {
+        notesImportBackdrop.classList.remove("open");
+        notesImportBackdrop.removeEventListener("click", onClick);
+        document.removeEventListener("keydown", onKey, true);
+        resolve(choice);
+      }
+      function onClick(event) {
+        const button = event.target.closest && event.target.closest("[data-notes-choice]");
+        if (button) finish(button.dataset.notesChoice);
+        else if (event.target === notesImportBackdrop) finish("cancel");
+      }
+      function onKey(event) {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          finish("cancel");
+        }
+      }
+      notesImportBackdrop.addEventListener("click", onClick);
+      document.addEventListener("keydown", onKey, true);
+      const primary = notesImportBackdrop.querySelector('[data-notes-choice="add"]');
+      if (primary) primary.focus();
+    });
+  }
+
+  function appendLoadedNotes(parsed) {
+    const existing = notes();
+    let nextId = existing.reduce(function (maxId, note) {
+      const id = Number(note && note.note_id);
+      return Number.isFinite(id) ? Math.max(maxId, id + 1) : maxId;
+    }, 0);
+    const idMap = Object.create(null);
+    parsed.forEach(function (note, index) {
+      const oldId = note.note_id != null ? note.note_id : index;
+      idMap[String(oldId)] = nextId++;
+    });
+    const added = parsed.map(function (note, index) {
+      const oldId = note.note_id != null ? note.note_id : index;
+      const copy = normalizeNote(JSON.parse(JSON.stringify(note)), idMap[String(oldId)]);
+      copy.note_id = idMap[String(oldId)];
+      (copy.anchors || []).forEach(function (anchor) {
+        if (anchor.parent_note_id != null && Object.prototype.hasOwnProperty.call(idMap, String(anchor.parent_note_id))) {
+          anchor.parent_note_id = idMap[String(anchor.parent_note_id)];
+        }
+      });
+      return copy;
+    });
+    state.notes = existing.concat(added);
+  }
+
+  async function applyLoadedNotes(parsed, label) {
     if (notesLocked) return false;
-    const nCur = notes().length;
-    const nNew = parsed.length;
-    const msg =
-      "Replace all current notes (" + nCur + ") with " + nNew +
-      " from the file? This cannot be undone from the page.";
-    if (!confirm(msg)) return false;
+    const choice = await notesImportChoice(notes().length, parsed.length, label);
+    if (choice === "cancel") return false;
     resolveNotesCellIds(parsed);
-    state.notes = parsed;
+    if (choice === "add") appendLoadedNotes(parsed);
+    else state.notes = parsed;
     recolorAutoNotes();
     applyClientHighlights();
     return true;
@@ -1177,7 +1740,9 @@ async function makeHtmlSelfContained(html) {
       reader.onload = function () {
         try {
           const parsed = loadNotesFromText(String(reader.result || ""), file.name);
-          applyLoadedNotes(parsed);
+          applyLoadedNotes(parsed, file.name).catch(function (e) {
+            alert("Could not load notes: " + (e && e.message ? e.message : e));
+          });
         } catch (e) {
           alert("Could not load notes: " + (e && e.message ? e.message : e));
         }
@@ -1292,8 +1857,163 @@ async function makeHtmlSelfContained(html) {
     return matched;
   }
 
+  function isDiffDecoration(note) {
+    return String(note && note.note_id != null ? note.note_id : "").indexOf("__diff_") === 0;
+  }
+
+  function decorationKey(note) {
+    return note.note_id + ":" + (note.anchor_index != null ? note.anchor_index : 0);
+  }
+
+  function isPartialNoteDiffCrossing(a, b) {
+    if (isDiffDecoration(a) === isDiffDecoration(b)) return false;
+    const note = isDiffDecoration(a) ? b : a;
+    const diff = isDiffDecoration(a) ? a : b;
+    if (note.start >= diff.end || diff.start >= note.end) return false;
+    const noteContains = note.start <= diff.start && note.end >= diff.end;
+    const diffContains = diff.start <= note.start && diff.end >= note.end;
+    return !noteContains && !diffContains;
+  }
+
+  function containmentContainerKeys(notes) {
+    const containers = {};
+    const userNotes = notes.filter(function (note) { return !isDiffDecoration(note); });
+    const diffs = notes.filter(isDiffDecoration);
+    function setContainer(container, contained, level) {
+      const key = decorationKey(container);
+      const containedKey = decorationKey(contained);
+      const info = containers[key] || { level: 0, padLeft: false, padRight: false, children: {} };
+      info.level = Math.max(info.level, level);
+      if (container.start === contained.start) info.padLeft = true;
+      if (container.end === contained.end) info.padRight = true;
+      if (key !== containedKey) info.children[containedKey] = true;
+      containers[key] = info;
+    }
+    function compareNoteOrder(a, b) {
+      const la = a.end - a.start;
+      const lb = b.end - b.start;
+      if (a.start !== b.start) return a.start - b.start;
+      if (la !== lb) return lb - la;
+      if (a.note_id !== b.note_id) {
+        if (typeof a.note_id === "number" && typeof b.note_id === "number") {
+          return a.note_id - b.note_id;
+        }
+        return String(a.note_id).localeCompare(String(b.note_id));
+      }
+      return (a.anchor_index || 0) - (b.anchor_index || 0);
+    }
+    userNotes.forEach(function (note) {
+      diffs.forEach(function (diff) {
+        if (note.start >= diff.end || diff.start >= note.end) return;
+        const same = note.start === diff.start && note.end === diff.end;
+        const noteContains = note.start <= diff.start && note.end >= diff.end;
+        const diffContains = diff.start <= note.start && diff.end >= note.end;
+        if (same || diffContains) setContainer(diff, note, 1);
+        else if (noteContains || isPartialNoteDiffCrossing(note, diff)) {
+          setContainer(note, diff, 1);
+        }
+      });
+    });
+    userNotes.forEach(function (a, ai) {
+      userNotes.slice(ai + 1).forEach(function (b) {
+        if (decorationKey(a) === decorationKey(b) || a.start >= b.end || b.start >= a.end) return;
+        const aContains = a.start <= b.start && a.end >= b.end;
+        const bContains = b.start <= a.start && b.end >= a.end;
+        let outer;
+        let inner;
+        if (aContains && !bContains) {
+          outer = a; inner = b;
+        } else if (bContains && !aContains) {
+          outer = b; inner = a;
+        } else if (compareNoteOrder(a, b) <= 0) {
+          outer = a; inner = b;
+        } else {
+          outer = b; inner = a;
+        }
+        setContainer(outer, inner, 1);
+      });
+    });
+    function resolveLevel(key, visiting) {
+      const info = containers[key];
+      if (!info) return 0;
+      if (info.resolved) return info.level;
+      if (visiting[key]) return info.level;
+      visiting[key] = true;
+      let level = Math.max(1, info.level);
+      Object.keys(info.children).forEach(function (childKey) {
+        level = Math.max(level, 1 + resolveLevel(childKey, visiting));
+      });
+      delete visiting[key];
+      info.level = level;
+      info.resolved = true;
+      return level;
+    }
+    Object.keys(containers).forEach(function (key) { resolveLevel(key, {}); });
+    return containers;
+  }
+
+  function addOverlapClass(classes, index, name) {
+    classes[index] += (classes[index] ? " " : "") + name;
+  }
+
+  function overlapPresentationForEdges(cover, containerKeys, isFirst, isLast) {
+    const exposedLeft = cover.length > 0 && cover.every(isFirst);
+    const exposedRight = cover.length > 0 && cover.every(isLast);
+    const classes = cover.map(function (note) {
+      const info = containerKeys[decorationKey(note)];
+      let className = info
+        ? "note-diff-container" +
+          (info.level > 1 ? " note-diff-outer-container" : "") +
+          (info.padLeft && isFirst(note) ? " note-diff-pad-left" : "") +
+          (info.padRight && isLast(note) ? " note-diff-pad-right" : "")
+        : "";
+      if (cover.length > 1) className += (className ? " " : "") + "note-overlap-intermediate";
+      if (!isFirst(note) || !exposedLeft) className += (className ? " " : "") + "note-overlap-open-left";
+      else if (info) className += (className ? " " : "") + "note-overlap-exposed-left";
+      if (!isLast(note) || !exposedRight) className += (className ? " " : "") + "note-overlap-open-right";
+      else if (info) className += (className ? " " : "") + "note-overlap-exposed-right";
+      return className;
+    });
+    let noteIndex = -1;
+    let diffIndex = -1;
+    cover.forEach(function (note, index) {
+      if (isDiffDecoration(note)) diffIndex = index;
+      else noteIndex = index;
+    });
+    if (noteIndex < 0 || diffIndex < 0) return classes;
+    cover.forEach(function (note, index) {
+      if (index !== noteIndex && !isDiffDecoration(note)) {
+        addOverlapClass(classes, index, "note-overlap-muted");
+      }
+    });
+    const note = cover[noteIndex];
+    const diff = cover[diffIndex];
+    const same = note.start === diff.start && note.end === diff.end;
+    if (same) {
+      addOverlapClass(classes, diffIndex, "note-diff-equal");
+    }
+    return classes;
+  }
+
+  function overlapPresentation(cover, containerKeys, segmentStart, segmentEnd) {
+    return overlapPresentationForEdges(
+      cover,
+      containerKeys,
+      function (note) { return segmentStart === note.start; },
+      function (note) { return segmentEnd === note.end; }
+    );
+  }
+
+  function overlapPaintStyle(note, containerKeys) {
+    const info = containerKeys[decorationKey(note)];
+    if (!info) return "";
+    const expand = (18 + (Math.max(1, info.level) - 1) * 16) / 100;
+    return "--note-overlap-expand:" + expand.toFixed(2).replace(/^0/, "") + "em;";
+  }
+
   function renderStyledPlain(source, styles, matched) {
     const intervals = [];
+    const containerKeys = containmentContainerKeys(matched);
     matched.forEach(function (n) {
       lineSegments(n.start, n.end, source).forEach(function (pair) {
         intervals.push({ a: pair[0], b: pair[1], note: n });
@@ -1318,10 +2038,24 @@ async function makeHtmlSelfContained(html) {
         }
       });
       hit.sort(function (a, b) {
+        const aLevel = containerKeys[decorationKey(a)] ? containerKeys[decorationKey(a)].level : 0;
+        const bLevel = containerKeys[decorationKey(b)] ? containerKeys[decorationKey(b)].level : 0;
+        if (aLevel !== bLevel) return bLevel - aLevel;
+        if (isPartialNoteDiffCrossing(a, b)) {
+          return isDiffDecoration(a) ? 1 : -1;
+        }
         const la = a.end - a.start, lb = b.end - b.start;
         if (a.start !== b.start) return a.start - b.start;
         if (la !== lb) return lb - la;
-        if (a.note_id !== b.note_id) return a.note_id - b.note_id;
+        if (a.note_id !== b.note_id) {
+          if (isDiffDecoration(a) !== isDiffDecoration(b)) {
+            return isDiffDecoration(a) ? -1 : 1;
+          }
+          if (typeof a.note_id === "number" && typeof b.note_id === "number") {
+            return a.note_id - b.note_id;
+          }
+          return String(a.note_id).localeCompare(String(b.note_id));
+        }
         return (a.anchor_index || 0) - (b.anchor_index || 0);
       });
       return hit;
@@ -1346,6 +2080,7 @@ async function makeHtmlSelfContained(html) {
     let html = "";
     segments.forEach(function (seg, si) {
       const a = seg.a, b = seg.b, cover = seg.cover;
+      const overlapClasses = overlapPresentation(cover, containerKeys, a, b);
       let styled = "";
       let i = a;
       while (i < b) {
@@ -1357,16 +2092,28 @@ async function makeHtmlSelfContained(html) {
         styled += piece;
         i = j;
       }
+      if (
+        cover.length &&
+        containerKeys[decorationKey(cover[cover.length - 1])]
+      ) {
+        styled = '<span class="note-overlap-content">' + styled + "</span>";
+      }
       const opens = [];
       const closes = [];
-      cover.forEach(function (note) {
+      cover.forEach(function (note, coverIndex) {
         const ai = note.anchor_index != null ? note.anchor_index : 0;
         const key = note.note_id + ":" + ai;
         const isAnchor = !!(note.has_comment && anchorSeg[key] === si);
+        const diffDecoration = isDiffDecoration(note);
+        const bg = highlightBg(note);
         opens.push(
-          '<mark class="' + diffDecorationClass(note.note_id) + '" data-note="' + note.note_id + '" data-anchor="' + ai + '"' +
+          '<mark class="' + diffDecorationClass(note.note_id) +
+          (overlapClasses[coverIndex] ? " " + overlapClasses[coverIndex] : "") +
+          '" data-note="' + note.note_id + '" data-anchor="' + ai + '"' +
           (isAnchor ? ' data-note-anchor="1"' : "") +
-          ' style="background-color:' + escapeHtml(highlightBg(note)) + '">'
+          ' style="' + overlapPaintStyle(note, containerKeys) +
+          (diffDecoration ? "--diff-highlight:" : "--note-highlight:") +
+          escapeHtml(bg) + ";background-color:" + escapeHtml(bg) + '">'
         );
         closes.push("</mark>");
       });
@@ -1568,19 +2315,11 @@ async function makeHtmlSelfContained(html) {
     // Matching uses soft needles against concatenated non-math text + we also try data-tex separately
     const textContent = nodes.map(function (n) { return n.nodeValue; }).join("");
     if (!matched.length) return;
+    const containerKeys = containmentContainerKeys(matched);
 
-    const cover = [];
-    for (let i = 0; i < textContent.length; i++) cover[i] = [];
-    matched.forEach(function (note) {
-      noteTextRangesInRendered(textContent, source, note).forEach(function (pair) {
-        const a = Math.max(0, Math.min(pair[0], textContent.length));
-        const b = Math.max(0, Math.min(pair[1], textContent.length));
-        for (let i = a; i < b; i++) cover[i].push(note);
-      });
-    });
-    // Highlight .tex-math only when that instance's SOURCE range overlaps the note.
-    // Walk DOM formulas in order; bind each to the next non-overlapping source match
-    // of its data-tex (same sequencing as findNth) â never paint every identical formula.
+    // Bind rendered formulas to their exact source instances before prose
+    // matching so a fragment inside LaTeX cannot accidentally highlight the
+    // same letters in surrounding prose.
     const texEls = Array.prototype.slice.call(root.querySelectorAll(".tex-math[data-tex]")).filter(function (el) {
       return !el.closest(".markdown-diff-old,.diff-inline-del,.markdown-diff-list-item-old");
     });
@@ -1600,10 +2339,27 @@ async function makeHtmlSelfContained(html) {
       texBindings.push({ el: el, start: idx, end: idx + tex.length, tex: tex });
       texSearchFrom = idx + tex.length;
     });
+
+    const cover = [];
+    for (let i = 0; i < textContent.length; i++) cover[i] = [];
+    matched.forEach(function (note) {
+      const whollyInsideMath = texBindings.some(function (binding) {
+        return note.start >= binding.start && note.end <= binding.end;
+      });
+      if (whollyInsideMath) return;
+      noteTextRangesInRendered(textContent, source, note).forEach(function (pair) {
+        const a = Math.max(0, Math.min(pair[0], textContent.length));
+        const b = Math.max(0, Math.min(pair[1], textContent.length));
+        for (let i = a; i < b; i++) cover[i].push(note);
+      });
+    });
+    // Highlight .tex-math only when that instance's SOURCE range overlaps the note.
+    // Walk DOM formulas in order; bind each to the next non-overlapping source match
+    // of its data-tex (same sequencing as findNth) â never paint every identical formula.
     matched.forEach(function (note) {
       texBindings.forEach(function (b) {
         if (!(b.start < note.end && b.end > note.start)) return;
-        if (b.el.querySelector("mark.note-hl")) return;
+        if (markPartialLatexBinding(b, note)) return;
         const mark = document.createElement("mark");
         mark.className = b.el.querySelector(".katex-display")
           ? "note-hl note-hl-math-display"
@@ -1624,6 +2380,9 @@ async function makeHtmlSelfContained(html) {
         if (!seen[key]) { uniq.push(n); seen[key] = true; }
       });
       uniq.sort(function (a, b) {
+        const aLevel = containerKeys[decorationKey(a)] ? containerKeys[decorationKey(a)].level : 0;
+        const bLevel = containerKeys[decorationKey(b)] ? containerKeys[decorationKey(b)].level : 0;
+        if (aLevel !== bLevel) return bLevel - aLevel;
         const la = a.end - a.start, lb = b.end - b.start;
         if (a.start !== b.start) return a.start - b.start;
         if (la !== lb) return lb - la;
@@ -1632,6 +2391,16 @@ async function makeHtmlSelfContained(html) {
       });
       cover[i] = uniq;
     }
+
+    const firstOffset = {};
+    const lastOffset = {};
+    cover.forEach(function (notesHere, offset) {
+      notesHere.forEach(function (note) {
+        const key = decorationKey(note);
+        if (firstOffset[key] == null) firstOffset[key] = offset;
+        lastOffset[key] = offset + 1;
+      });
+    });
 
     if (!textContent) {
       finalizeNoteAnchors(root, matched);
@@ -1664,14 +2433,36 @@ async function makeHtmlSelfContained(html) {
       if (parts.length === 1 && parts[0].notes.length === 0) continue;
       const frag = document.createDocumentFragment();
       parts.forEach(function (p) {
+        const partStart = start + p.i;
+        const partEnd = start + p.j;
+        const overlapClasses = overlapPresentationForEdges(
+          p.notes,
+          containerKeys,
+          function (candidate) { return firstOffset[decorationKey(candidate)] === partStart; },
+          function (candidate) { return lastOffset[decorationKey(candidate)] === partEnd; }
+        );
         let nodeOut = document.createTextNode(val.slice(p.i, p.j));
+        if (
+          p.notes.length &&
+          containerKeys[decorationKey(p.notes[p.notes.length - 1])]
+        ) {
+          const content = document.createElement("span");
+          content.className = "note-overlap-content";
+          content.appendChild(nodeOut);
+          nodeOut = content;
+        }
         for (let k = p.notes.length - 1; k >= 0; k--) {
           const note = p.notes[k];
           const mark = document.createElement("mark");
-          mark.className = "note-hl";
+          const diffDecoration = isDiffDecoration(note);
+          const bg = highlightBg(note);
+          mark.className = diffDecorationClass(note.note_id) +
+            (overlapClasses[k] ? " " + overlapClasses[k] : "");
           mark.setAttribute("data-note", String(note.note_id));
           mark.setAttribute("data-anchor", String(note.anchor_index != null ? note.anchor_index : 0));
-          mark.style.backgroundColor = highlightBg(note);
+          mark.style.cssText = overlapPaintStyle(note, containerKeys);
+          mark.style.setProperty(diffDecoration ? "--diff-highlight" : "--note-highlight", bg);
+          mark.style.backgroundColor = bg;
           mark.appendChild(nodeOut);
           nodeOut = mark;
         }
@@ -1713,6 +2504,165 @@ async function makeHtmlSelfContained(html) {
     el.innerHTML = renderStyledPlain(text, styles, matched);
   }
 
+  function latexRenderParts(raw) {
+    let tex = String(raw || "");
+    let display = false;
+    if (tex.slice(0, 2) === "$$" && tex.slice(-2) === "$$" && tex.length >= 4) {
+      tex = tex.slice(2, -2);
+      display = true;
+    } else if (tex.slice(0, 3) === "\\\\[" && tex.slice(-3) === "\\\\]") {
+      tex = tex.slice(3, -3);
+      display = true;
+    } else if (tex.slice(0, 3) === "\\\\(" && tex.slice(-3) === "\\\\)") {
+      tex = tex.slice(3, -3);
+    } else if (tex.slice(0, 2) === "\\[" && tex.slice(-2) === "\\]") {
+      tex = tex.slice(2, -2);
+      display = true;
+    } else if (tex.slice(0, 2) === "\\(" && tex.slice(-2) === "\\)") {
+      tex = tex.slice(2, -2);
+    } else if (tex.charAt(0) === "$" && tex.charAt(tex.length - 1) === "$" && tex.length >= 3) {
+      tex = tex.slice(1, -1);
+    } else if (tex.slice(0, 6) === "\\begin") {
+      display = true;
+    }
+    return { tex: tex, display: display };
+  }
+
+  function latexInnerBounds(raw) {
+    raw = String(raw || "");
+    if (raw.slice(0, 2) === "$$" && raw.slice(-2) === "$$" && raw.length >= 4) {
+      return { start: 2, end: raw.length - 2 };
+    }
+    if ((raw.slice(0, 3) === "\\\\[" && raw.slice(-3) === "\\\\]") ||
+        (raw.slice(0, 3) === "\\\\(" && raw.slice(-3) === "\\\\)")) {
+      return { start: 3, end: raw.length - 3 };
+    }
+    if ((raw.slice(0, 2) === "\\[" && raw.slice(-2) === "\\]") ||
+        (raw.slice(0, 2) === "\\(" && raw.slice(-2) === "\\)")) {
+      return { start: 2, end: raw.length - 2 };
+    }
+    if (raw.charAt(0) === "$" && raw.charAt(raw.length - 1) === "$" && raw.length >= 2) {
+      return { start: 1, end: raw.length - 1 };
+    }
+    return { start: 0, end: raw.length };
+  }
+
+  function katexTextNodes(root, omitDeleted) {
+    const nodes = [];
+    if (!root) return nodes;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode: function (node) {
+        const parent = node.parentElement;
+        if (!node.nodeValue || !parent) return NodeFilter.FILTER_REJECT;
+        if (omitDeleted && parent.closest && parent.closest(".noted-latex-diff-del")) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    let node;
+    while ((node = walker.nextNode())) nodes.push(node);
+    return nodes;
+  }
+
+  function latexFragmentVisibleText(fragment) {
+    fragment = String(fragment || "");
+    if (!fragment || typeof katex === "undefined" || !katex || typeof katex.render !== "function") return "";
+    const holder = document.createElement("span");
+    try {
+      katex.render(fragment, holder, { throwOnError: true, displayMode: false, strict: "ignore" });
+    } catch (_error) {
+      return "";
+    }
+    const html = holder.querySelector(".katex-html");
+    return html ? html.textContent : "";
+  }
+
+  function wrapKatexTextRange(root, start, end, note) {
+    const nodes = katexTextNodes(root, true);
+    let offset = 0;
+    let wrapped = false;
+    nodes.forEach(function (node) {
+      const value = node.nodeValue || "";
+      const nodeStart = offset;
+      const nodeEnd = nodeStart + value.length;
+      offset = nodeEnd;
+      const localStart = Math.max(0, start - nodeStart);
+      const localEnd = Math.min(value.length, end - nodeStart);
+      if (localEnd <= localStart || !node.parentNode) return;
+      const fragment = document.createDocumentFragment();
+      if (localStart) fragment.appendChild(document.createTextNode(value.slice(0, localStart)));
+      const mark = document.createElement("mark");
+      mark.className = "note-hl note-hl-math-partial";
+      mark.setAttribute("data-note", String(note.note_id));
+      mark.setAttribute("data-anchor", String(note.anchor_index != null ? note.anchor_index : 0));
+      mark.style.backgroundColor = highlightBg(note);
+      mark.appendChild(document.createTextNode(value.slice(localStart, localEnd)));
+      fragment.appendChild(mark);
+      if (localEnd < value.length) fragment.appendChild(document.createTextNode(value.slice(localEnd)));
+      node.parentNode.replaceChild(fragment, node);
+      wrapped = true;
+    });
+    return wrapped;
+  }
+
+  function markPartialLatexBinding(binding, note) {
+    const raw = binding.tex;
+    const bounds = latexInnerBounds(raw);
+    const relativeStart = Math.max(bounds.start, note.start - binding.start);
+    const relativeEnd = Math.min(bounds.end, note.end - binding.start);
+    if (!(relativeEnd > relativeStart)) return false;
+    if (relativeStart === bounds.start && relativeEnd === bounds.end) return false;
+    const sourceFragment = raw.slice(relativeStart, relativeEnd);
+    const visibleFragment = latexFragmentVisibleText(sourceFragment);
+    if (!visibleFragment) return false;
+    const sourceOccurrence = countNonOverlappingBefore(
+      raw.slice(bounds.start, bounds.end),
+      sourceFragment,
+      relativeStart - bounds.start
+    );
+    let marked = false;
+    Array.prototype.forEach.call(binding.el.querySelectorAll(".katex-html"), function (htmlRoot) {
+      const text = katexTextNodes(htmlRoot, true).map(function (node) { return node.nodeValue; }).join("");
+      let at = findNthInHaystack(text, visibleFragment, sourceOccurrence);
+      if (at < 0) at = text.indexOf(visibleFragment);
+      if (at >= 0 && wrapKatexTextRange(htmlRoot, at, at + visibleFragment.length, note)) marked = true;
+    });
+    return marked;
+  }
+
+  function latexDiffTrust(context) {
+    return context.command === "\\htmlClass" &&
+      /^(?:noted-latex-diff-add|noted-latex-diff-del|noted-latex-diff-keep|(?:noted-latex-diff-add|noted-latex-diff-del) noted-latex-diff-container)$/.test(context.class || "");
+  }
+
+  function renderedKatexNode(parts, options, className) {
+    const holder = document.createElement("span");
+    katex.render(parts.tex, holder, options);
+    const node = holder.firstElementChild;
+    if (!node) throw new Error("KaTeX produced no rendered node");
+    node.classList.add(className);
+    return node;
+  }
+
+  function renderWholeLatexDiffFallback(el, baseRaw, headRaw) {
+    if (!el.parentNode) return;
+    const fragment = document.createDocumentFragment();
+    [["del", baseRaw], ["add", headRaw]].forEach(function (entry) {
+      const mark = document.createElement("mark");
+      mark.className = "diff-inline diff-inline-" + entry[0] + " latex-diff-whole";
+      const span = document.createElement("span");
+      span.className = "tex-math";
+      span.setAttribute("data-tex", entry[1]);
+      span.textContent = entry[1];
+      mark.appendChild(span);
+      fragment.appendChild(mark);
+      const parts = latexRenderParts(entry[1]);
+      try { katex.render(parts.tex, span, { throwOnError: false, displayMode: parts.display }); } catch (_error) {}
+    });
+    el.parentNode.replaceChild(fragment, el);
+  }
+
   function typesetMath(scope) {
     if (typeof katex === "undefined" || !katex || typeof katex.render !== "function") return;
     const container = scope || document;
@@ -1720,27 +2670,37 @@ async function makeHtmlSelfContained(html) {
       if (el.querySelector(".katex")) return;
       const raw = el.getAttribute("data-tex") || "";
       if (!raw) return;
-      let tex = raw;
-      let display = false;
-      if (raw.slice(0, 2) === "$$" && raw.slice(-2) === "$$" && raw.length >= 4) {
-        tex = raw.slice(2, -2);
-        display = true;
-      } else if (raw.slice(0, 3) === "\\\\[" && raw.slice(-3) === "\\\\]") {
-        tex = raw.slice(3, -3);
-        display = true;
-      } else if (raw.slice(0, 3) === "\\\\(" && raw.slice(-3) === "\\\\)") {
-        tex = raw.slice(3, -3);
-      } else if (raw.slice(0, 2) === "\\[" && raw.slice(-2) === "\\]") {
-        tex = raw.slice(2, -2);
-        display = true;
-      } else if (raw.slice(0, 2) === "\\(" && raw.slice(-2) === "\\)") {
-        tex = raw.slice(2, -2);
-      } else if (raw.charAt(0) === "$" && raw.charAt(raw.length - 1) === "$" && raw.length >= 3) {
-        tex = raw.slice(1, -1);
-      } else if (raw.slice(0, 6) === "\\begin") {
-        display = true;
+      const diffRaw = el.getAttribute("data-latex-diff-tex");
+      const parts = latexRenderParts(diffRaw || raw);
+      if (diffRaw != null) {
+        try {
+          const diffOptions = {
+            throwOnError: true,
+            displayMode: parts.display,
+            strict: "ignore",
+            trust: latexDiffTrust,
+          };
+          const additionsRaw = el.getAttribute("data-latex-diff-additions-tex");
+          if (additionsRaw != null) {
+            const decoratedNode = renderedKatexNode(parts, diffOptions, "latex-diff-decorated");
+            const additionsParts = latexRenderParts(additionsRaw);
+            const additionsNode = renderedKatexNode(additionsParts, {
+              throwOnError: true,
+              displayMode: additionsParts.display,
+              strict: "ignore",
+            }, "latex-diff-additions-head");
+            el.textContent = "";
+            el.appendChild(decoratedNode);
+            el.appendChild(additionsNode);
+          } else {
+            katex.render(parts.tex, el, diffOptions);
+          }
+        } catch (_error) {
+          renderWholeLatexDiffFallback(el, el.getAttribute("data-latex-diff-base") || "", raw);
+        }
+        return;
       }
-      try { katex.render(tex, el, { throwOnError: false, displayMode: display }); } catch (e) {}
+      try { katex.render(parts.tex, el, { throwOnError: false, displayMode: parts.display }); } catch (_error) {}
     });
   }
 
@@ -1791,9 +2751,18 @@ async function makeHtmlSelfContained(html) {
       ? (' data-cell-id="' + escapeHtml(String(norm.cell_id)) + '"') : "";
     const parentAttr = (pA.target === "note" && pA.parent_note_id != null) ? String(pA.parent_note_id) : "";
     const hdr = (norm.header && String(norm.header).trim()) || "";
+    const copyIcon = '<svg class="note-action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+      '<rect x="9" y="9" width="11" height="11" rx="2"></rect>' +
+      '<path d="M15 9V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h3"></path></svg>';
+    const anchorIcon = '<svg class="note-action-icon note-action-icon-anchor" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+      '<circle cx="12" cy="5" r="2"></circle><path d="M12 7v13M7 10h10M5 15c0 3 3 5 7 5s7-2 7-5M5 15l-3 3M19 15l3 3"></path></svg>';
+    const copyActionsHtml = !state.showNoteCopyButtons ? "" : '<div class="note-card-actions" aria-label="Copy note">' +
+      '<button type="button" data-copy-note="fields" aria-label="Copy note" title="Copy note">' + copyIcon + '</button>' +
+      '<button type="button" data-copy-note="anchors" aria-label="Copy note with anchors" title="Copy note with anchors">' + copyIcon + anchorIcon + '</button>' +
+      "</div>";
     const headerHtml = hdr
-      ? ('<div class="note-card-header">' + escapeHtml(hdr) + "</div>")
-      : "";
+      ? ('<div class="note-card-header"><span class="note-card-title">' + escapeHtml(hdr) + "</span>" + copyActionsHtml + "</div>")
+      : (copyActionsHtml ? '<div class="note-card-title-row-empty">' + copyActionsHtml + "</div>" : "");
     return (
       '<div class="note-card' + nest + '" id="note-comment-' + norm.note_id + '" data-note="' + norm.note_id +
       '" data-parent-note="' + parentAttr +
@@ -2463,6 +3432,31 @@ async function makeHtmlSelfContained(html) {
     });
   }
 
+  function collapsedOutputAnchorRanges(noteId, visibleMarks) {
+    const visibleAnchors = Object.create(null);
+    (visibleMarks || []).forEach(function (mark) {
+      visibleAnchors[mark.getAttribute("data-anchor") || "0"] = true;
+    });
+    const ranges = [];
+    Array.prototype.forEach.call(
+      document.querySelectorAll('mark.note-hl[data-note="' + noteId + '"]'),
+      function (mark) {
+        const body = mark.closest && mark.closest(".output-collapse-body");
+        const collapse = body && body.parentElement;
+        if (!collapse || !collapse.classList.contains("is-tall") || collapse.classList.contains("is-open")) return;
+        const anchorIndex = mark.getAttribute("data-anchor") || "0";
+        if (visibleAnchors[anchorIndex]) return;
+        const duplicate = ranges.some(function (range) {
+          return range.collapse === collapse && range.anchorIndex === anchorIndex;
+        });
+        if (duplicate) return;
+        const toggle = directChildWithClass(collapse, "output-collapse-toggle");
+        if (toggle) ranges.push({ collapse: collapse, toggle: toggle, anchorIndex: anchorIndex });
+      }
+    );
+    return ranges;
+  }
+
   const CELL_RANGE_ROUTE_LANE_SPACING = 11;
   const CELL_RANGE_ROUTE_TRANSITION_HEIGHT = 8;
 
@@ -2599,6 +3593,7 @@ async function makeHtmlSelfContained(html) {
       const items = group.map(function (entry) {
         const id = entry.card.getAttribute("data-note");
         const marks = collectAllAnchorMarks(id);
+        const collapsedOutputRanges = collapsedOutputAnchorRanges(id, marks);
         const bodyEl = entry.card.querySelector(".note-card-body");
         const headerEl = entry.card.querySelector(".note-card-header");
         let firstLineH = 0;
@@ -2616,11 +3611,12 @@ async function makeHtmlSelfContained(html) {
           headerBand = headerEl.offsetHeight + (parseFloat(hs.marginBottom) || 0);
         }
         let targetTop = Math.max(0, entry.row.getBoundingClientRect().top - stackRect.top);
-        if (marks.length) {
+        const positionAnchors = marks.concat(collapsedOutputRanges.map(function (range) { return range.toggle; }));
+        if (positionAnchors.length) {
           let sumMid = 0;
-          marks.forEach(function (mark) { sumMid += markAnchorMidY(mark, stackRect.top); });
+          positionAnchors.forEach(function (mark) { sumMid += markAnchorMidY(mark, stackRect.top); });
           const firstVisibleLineOffset = Math.min(entry.card.offsetHeight / 2, 14);
-          targetTop = (sumMid / marks.length) - firstVisibleLineOffset;
+          targetTop = (sumMid / positionAnchors.length) - firstVisibleLineOffset;
         }
         return { entry: entry, targetTop: targetTop, height: Math.max(entry.card.offsetHeight, 40) };
       });
@@ -2664,7 +3660,8 @@ async function makeHtmlSelfContained(html) {
         const id = card.getAttribute("data-note");
         const connectorOpacity = noteOpacity(byIdLayout[id]);
         let marks = collectAllAnchorMarks(id);
-        if (!marks.length) {
+        const collapsedOutputRanges = collapsedOutputAnchorRanges(id, marks);
+        if (!marks.length && !collapsedOutputRanges.length) {
           const fallback = document.querySelector('mark.note-hl[data-note="' + id + '"]');
           if (fallback) marks = [fallback];
         }
@@ -2702,6 +3699,45 @@ async function makeHtmlSelfContained(html) {
             color: getComputedStyle(card).getPropertyValue("--note-color").trim() || "#888"
           });
         }
+        function queueCollapsedOutputRange(range) {
+          const bounds = range.toggle.getBoundingClientRect();
+          const cardBounds = card.getBoundingClientRect();
+          if (!(bounds.width > 0) || !(bounds.height > 0)) return;
+          const rootFontSize = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+          const strokeWidth = Math.max(3, state.noteConnectorThickness * rootFontSize);
+          const computed = getComputedStyle(range.toggle);
+          const radius = Math.max(0, Math.min(
+            bounds.height / 2,
+            parseFloat(computed.borderTopLeftRadius) || parseFloat(computed.borderRadius) || 0
+          ));
+          const topY = bounds.top - rowRect.top;
+          const bottomY = bounds.bottom - rowRect.top;
+          const x1 = bounds.right - rowRect.left;
+          const x2 = cardBounds.left - rowRect.left;
+          const y2 = cardBounds.top + Math.min(cardBounds.height / 2, 14) - rowRect.top;
+          minY = Math.min(minY, topY, bottomY, y2);
+          maxY = Math.max(maxY, topY, bottomY, y2);
+          maxX = Math.max(maxX, x1, x2);
+          segments.push({
+            isRangeBrace: true,
+            isCollapsedOutputRange: true,
+            x1: x1,
+            y1: topY,
+            yBottom: bottomY,
+            x2: x2,
+            y2: y2,
+            topLineX: bounds.left - rowRect.left + radius,
+            bottomLineX: bounds.left - rowRect.left + radius,
+            topCornerRadius: radius,
+            bottomCornerRadius: radius,
+            rangeStrokeWidth: strokeWidth,
+            noteId: String(id),
+            anchorIndex: range.anchorIndex,
+            routeKey: "",
+            opacity: connectorOpacity,
+            color: getComputedStyle(card).getPropertyValue("--note-color").trim() || "#888"
+          });
+        }
         marks.forEach(function (anchor) {
           if (anchor && anchor.classList && anchor.classList.contains("cell-range-boundary")) {
             const anchorIndex = anchor.getAttribute("data-anchor") || "0";
@@ -2714,6 +3750,7 @@ async function makeHtmlSelfContained(html) {
           }
           queueConnector(anchor);
         });
+        collapsedOutputRanges.forEach(queueCollapsedOutputRange);
         Object.keys(rangeBoundaryPairs).forEach(function (anchorIndex) {
           const pair = rangeBoundaryPairs[anchorIndex];
           if (!pair.start || !pair.end) {
@@ -2821,7 +3858,9 @@ async function makeHtmlSelfContained(html) {
         path.setAttribute("stroke", seg.color);
         path.setAttribute("stroke-opacity", String(seg.opacity));
         const lineGroup = document.createElementNS("http://www.w3.org/2000/svg", "g");
-        lineGroup.setAttribute("class", "note-connector-group" + (seg.isRangeBrace ? " cell-range-brace" : ""));
+        lineGroup.setAttribute("class", "note-connector-group" +
+          (seg.isRangeBrace ? " cell-range-brace" : "") +
+          (seg.isCollapsedOutputRange ? " collapsed-output-brace" : ""));
         lineGroup.setAttribute("data-note", seg.noteId);
         if (seg.isRangeBrace) {
           lineGroup.setAttribute("data-anchor", seg.anchorIndex);
@@ -3154,6 +4193,15 @@ async function makeHtmlSelfContained(html) {
     return (root && root.diff) || null;
   }
 
+  function readableMarkdownDiffView(cellId, source, diff) {
+    const meta = diffMetadataForCell(cellId);
+    const stored = diff && diff.readable_source;
+    if (meta && meta.markdown && stored && stored.source != null) {
+      return { source: String(stored.source), diff: stored };
+    }
+    return null;
+  }
+
   function diffViewForRoot(cellId, root) {
     const diff = diffMetadataForCell(cellId);
     if (!diff) return { source: cellSource(cellId), diff: null };
@@ -3165,25 +4213,45 @@ async function makeHtmlSelfContained(html) {
     }
     const view = root && root.closest ? root.closest(".diff-source-view") : null;
     if (view && view.classList.contains("diff-filtered-source") && diff.variants && diff.variants.filtered) {
-      return { source: String(diff.variants.filtered.source || ""), diff: diff.variants.filtered };
+      const filtered = diff.variants.filtered;
+      return readableMarkdownDiffView(cellId, String(filtered.source || ""), filtered) ||
+        { source: String(filtered.source || ""), diff: filtered };
     }
     if (view && view.classList.contains("diff-additions-source") && diff.variants && diff.variants.additions) {
-      return { source: String(diff.variants.additions.source || ""), diff: diff.variants.additions };
+      const filtered = diff.variants.filtered;
+      const readable = filtered && readableMarkdownDiffView(
+        cellId,
+        String(filtered.source || ""),
+        filtered
+      );
+      return readable ? additionsVariant(readable.source, readable.diff) :
+        { source: String(diff.variants.additions.source || ""), diff: diff.variants.additions };
     }
     if (root && root.classList && root.classList.contains("diff-right-source")) {
       return { source: String(diff.right_source || ""), diff: null };
     }
-    return { source: cellSource(cellId), diff: diff };
+    return readableMarkdownDiffView(cellId, cellSource(cellId), diff) ||
+      { source: cellSource(cellId), diff: diff };
   }
 
   function activeDiffSourceForCell(cellId) {
     const diff = diffMetadataForCell(cellId);
     if (!diff) return cellSource(cellId);
     const mode = document.body.getAttribute("data-diff-mode") || "full";
-    if (mode === "filtered" && diff.variants && diff.variants.filtered) return String(diff.variants.filtered.source || "");
-    if (mode === "additions" && diff.variants && diff.variants.additions) return String(diff.variants.additions.source || "");
+    if (mode === "filtered" && diff.variants && diff.variants.filtered) {
+      const filtered = diff.variants.filtered;
+      const readable = readableMarkdownDiffView(cellId, String(filtered.source || ""), filtered);
+      return readable ? readable.source : String(filtered.source || "");
+    }
+    if (mode === "additions" && diff.variants && diff.variants.additions) {
+      const filtered = diff.variants.filtered;
+      const readable = filtered && readableMarkdownDiffView(cellId, String(filtered.source || ""), filtered);
+      const additions = readable && additionsVariant(readable.source, readable.diff);
+      return additions ? additions.source : String(diff.variants.additions.source || "");
+    }
     if (mode === "off") return String(diff.right_source || "");
-    return cellSource(cellId);
+    const readable = readableMarkdownDiffView(cellId, cellSource(cellId), diff);
+    return readable ? readable.source : cellSource(cellId);
   }
 
   function studentSourceForCell(cellId) {
@@ -3393,11 +4461,11 @@ async function makeHtmlSelfContained(html) {
       return matchAnchorsOnText(displaySource, noteList, predicate);
     }
     const projection = diffProjectionToRight(displaySource, diff, rightSource);
-    if (!projection) return matchAnchorsOnText(displaySource, noteList, predicate);
+    if (!projection) return [];
     return matchAnchorsOnText(rightSource, noteList, predicate).map(function (matched) {
       const range = projection.rightRangeToDisplay(matched.start, matched.end);
-      return range ? Object.assign({}, matched, { start: range.start, end: range.end }) : matched;
-    });
+      return range ? Object.assign({}, matched, { start: range.start, end: range.end }) : null;
+    }).filter(Boolean);
   }
 
   function diffRootIsVisible(root) {
@@ -3421,7 +4489,8 @@ async function makeHtmlSelfContained(html) {
         if (!run || run.end <= run.start) continue;
         const deleted = run.status === "-";
         spans.push({
-          note_id: "__diff_" + (deleted ? "del" : "add") + "_" + serial++,
+          note_id: "__diff_" + (deleted ? "del" : "add") +
+            "_line_" + (i + 1) + "_" + serial++,
           color: deleted ? "#ffcdd2" : "#c8e6c9",
           opacity: 1,
           comment: "",
@@ -3636,8 +4705,13 @@ async function makeHtmlSelfContained(html) {
       if (!section || filtered.hidden) return;
       const filteredView = ensureDynamicDiffView(section, "diff-filtered-source");
       const additionsView = ensureDynamicDiffView(section, "diff-additions-source");
-      syncDynamicDiffChrome(filteredView, filtered);
-      syncDynamicDiffChrome(additionsView, diff.variants.additions);
+      const readableFiltered = readableMarkdownDiffView(cell.id, filtered.source, filtered);
+      const readableAdditions = readableFiltered && additionsVariant(
+        readableFiltered.source,
+        readableFiltered.diff
+      );
+      syncDynamicDiffChrome(filteredView, readableFiltered || filtered);
+      syncDynamicDiffChrome(additionsView, readableAdditions || diff.variants.additions);
     });
     state.diffIgnoreDeletionPatterns = deletionPatterns.slice();
     state.diffIgnoreAdditionPatterns = additionPatterns.slice();
@@ -3854,6 +4928,7 @@ async function makeHtmlSelfContained(html) {
       collapse.classList.toggle("is-open");
       collapse.dataset.userToggled = "1";
       updateOutputCollapseToggle(collapse);
+      refreshNoteGeometry();
     });
   }
 
@@ -3947,6 +5022,13 @@ async function makeHtmlSelfContained(html) {
       parent.removeChild(mark);
       parent.normalize();
     });
+    Array.prototype.slice.call(root.querySelectorAll("span.note-overlap-content")).reverse().forEach(function (content) {
+      const parent = content.parentNode;
+      if (!parent) return;
+      while (content.firstChild) parent.insertBefore(content.firstChild, content);
+      parent.removeChild(content);
+      parent.normalize();
+    });
   }
 
   function refreshMarkdownSourceDiff(section, cellId, ctype, diffModeOnly, diffVariantsOnly) {
@@ -3997,6 +5079,8 @@ async function makeHtmlSelfContained(html) {
 
     document.querySelectorAll("section.cell").forEach(function (section) {
       const cellId = section.getAttribute("data-cell-id") || section.getAttribute("data-cell");
+      const targetCell = newNotebookTargetForCell(cellId);
+      const anchorCellId = targetCell ? targetCell.cellId : cellId;
       const source = cellSource(cellId);
       const ctype = cellType(cellId);
 
@@ -4038,7 +5122,7 @@ async function makeHtmlSelfContained(html) {
         const oi = parseInt(el.getAttribute("data-output-index"), 10);
         const text = outputText(cellId, oi) || syntheticOutputText(cellId);
         const matchedOut = matchAnchorsOnText(text, notes(), function (a) {
-          return a.target === "output" && a.cell_id === cellId && a.output_index === oi;
+          return a.target === "output" && a.cell_id === anchorCellId && a.output_index === oi;
         });
         if (el.classList.contains("html-out")) {
           const raw = outputRawHtml(cellId, oi) || syntheticOutputRawHtml(cellId);
@@ -4333,21 +5417,25 @@ async function makeHtmlSelfContained(html) {
           matchedLen = soft.length;
         }
       }
-      if (atRel < 0 && cellProj && cellProj.visible && cellProj.v2s) {
+      if (atRel < 0 && cellProj && cellProj.visible && (cellProj.v2s || cellProj.identity)) {
+        const sourceIndex = function (visibleIndex) {
+          return cellProj.v2s ? cellProj.v2s[visibleIndex] : visibleIndex;
+        };
         let vIdx = cellProj.visible.indexOf(piece);
         let bestV = -1;
         while (vIdx >= 0) {
-          const s0 = cellProj.v2s[vIdx];
+          const s0 = sourceIndex(vIdx);
           if (s0 >= regionFrom && s0 < regionTo) {
-            if (bestV < 0 || Math.abs(s0 - regionFrom) < Math.abs(cellProj.v2s[bestV] - regionFrom)) {
+            if (bestV < 0 || Math.abs(s0 - regionFrom) < Math.abs(sourceIndex(bestV) - regionFrom)) {
               bestV = vIdx;
             }
           }
           vIdx = cellProj.visible.indexOf(piece, vIdx + piece.length);
         }
         if (bestV >= 0) {
-          const s0 = cellProj.v2s[bestV];
-          const s1 = cellProj.v2s[Math.min(bestV + piece.length - 1, cellProj.v2s.length - 1)] + 1;
+          const s0 = sourceIndex(bestV);
+          const lastVisible = Math.min(bestV + piece.length - 1, cellProj.visible.length - 1);
+          const s1 = sourceIndex(lastVisible) + 1;
           if (srcStart == null) srcStart = s0;
           srcEnd = s1;
           continue;
@@ -4393,10 +5481,139 @@ async function makeHtmlSelfContained(html) {
     return null;
   }
 
+  function normalizedKatexSelectionText(value) {
+    return String(value || "").replace(/[\u200b\ufeff]/g, "").replace(/\s+/g, "").trim();
+  }
+
+  function latexSourceFragmentForVisible(raw, selectedVisible, preferredRatio) {
+    raw = String(raw || "");
+    const bounds = latexInnerBounds(raw);
+    const inner = raw.slice(bounds.start, bounds.end);
+    const wanted = normalizedKatexSelectionText(selectedVisible);
+    if (!wanted || !inner) return null;
+    const candidates = [];
+    function consider(start, end) {
+      if (!(end > start)) return;
+      const fragment = inner.slice(start, end);
+      if (normalizedKatexSelectionText(latexFragmentVisibleText(fragment)) !== wanted) return;
+      const ratio = ((start + end) / 2) / Math.max(1, inner.length);
+      candidates.push({
+        start: bounds.start + start,
+        end: bounds.start + end,
+        score: Math.abs(ratio - preferredRatio) + fragment.length / Math.max(1, inner.length) * 0.0001,
+      });
+    }
+
+    let direct = inner.indexOf(selectedVisible);
+    while (selectedVisible && direct >= 0) {
+      consider(direct, direct + selectedVisible.length);
+      direct = inner.indexOf(selectedVisible, direct + Math.max(1, selectedVisible.length));
+    }
+
+    const tokens = [];
+    const tokenRe = /\\[A-Za-z]+|\\.|[A-Za-z0-9]+|[^\s]/g;
+    let token;
+    while ((token = tokenRe.exec(inner))) {
+      tokens.push({ start: token.index, end: token.index + token[0].length });
+    }
+    const maxCandidates = 512;
+    let tried = 0;
+    for (let i = 0; i < tokens.length && tried < maxCandidates; i++) {
+      for (let j = i; j < tokens.length && tried < maxCandidates; j++) {
+        tried += 1;
+        consider(tokens[i].start, tokens[j].end);
+      }
+    }
+    if (!candidates.length) return null;
+    candidates.sort(function (a, b) { return a.score - b.score; });
+    return candidates[0];
+  }
+
+  function mapSelectedMathToSource(source, root, range, proj) {
+    const texStarts = assignDomTexSourceStarts(source, proj);
+    const startTex = closestTexMath(range.startContainer, root);
+    const endTex = closestTexMath(range.endContainer, root);
+    if (startTex && startTex === endTex) {
+      const partIndex = proj.parts.findIndex(function (part) {
+        return part.kind === "tex" && part.node === startTex;
+      });
+      const texStart = partIndex >= 0 ? texStarts[partIndex] : -1;
+      const selected = range.toString();
+      const startElement = range.startContainer && range.startContainer.nodeType === 1
+        ? range.startContainer
+        : range.startContainer && range.startContainer.parentElement;
+      const htmlRoot = startElement && startElement.closest
+        ? startElement.closest(".katex-html")
+        : null;
+      const fullVisible = htmlRoot
+        ? katexTextNodes(htmlRoot, true).map(function (node) { return node.nodeValue; }).join("")
+        : "";
+      const selectedAt = fullVisible.indexOf(selected);
+      const preferredRatio = selectedAt >= 0
+        ? (selectedAt + selected.length / 2) / Math.max(1, fullVisible.length)
+        : 0.5;
+      const fragment = partIndex >= 0
+        ? latexSourceFragmentForVisible(proj.parts[partIndex].text, selected, preferredRatio)
+        : null;
+      if (fragment && texStart >= 0) {
+        const absoluteStart = texStart + fragment.start;
+        const absoluteEnd = texStart + fragment.end;
+        const hit = occurrenceAtSourceStart(
+          source,
+          source.slice(absoluteStart, absoluteEnd),
+          absoluteStart
+        );
+        if (hit) return hit;
+      }
+    }
+    let start = null;
+    let end = null;
+    for (let i = 0; i < proj.parts.length; i++) {
+      const part = proj.parts[i];
+      if (part.kind !== "tex" || texStarts[i] == null || texStarts[i] < 0) continue;
+      let selected = closestTexMath(range.startContainer, root) === part.node ||
+        closestTexMath(range.endContainer, root) === part.node;
+      if (!selected && typeof range.intersectsNode === "function") {
+        try { selected = range.intersectsNode(part.node); } catch (e) {}
+      }
+      if (!selected) continue;
+      if (start == null) start = texStarts[i];
+      end = texStarts[i] + part.text.length;
+    }
+    if (start == null || end == null || end <= start) return null;
+    return occurrenceAtSourceStart(source, source.slice(start, end), start);
+  }
+
   function mapSelectionToSource(cellId, root, range) {
     const view = diffViewForRoot(cellId, root);
     const source = view.source;
     const ctype = cellType(cellId);
+
+    // Source views are already a character-for-character rendering of the
+    // merged source. Mapping by DOM projection can choose an earlier repeated
+    // token after deleted spans are omitted, which then projects to no student
+    // text. Preserve the exact Range offset before projecting it to the right.
+    if (root.matches && root.matches("pre.source.annotatable")) {
+      const selected = range.toString().replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      if (!selected) return null;
+      let start = -1;
+      try {
+        const prefix = range.cloneRange();
+        prefix.selectNodeContents(root);
+        prefix.setEnd(range.startContainer, range.startOffset);
+        start = prefix.toString().replace(/\r\n/g, "\n").replace(/\r/g, "\n").length;
+      } catch (e) {}
+      let hit = start >= 0 ? occurrenceAtSourceStart(source, selected, start) : null;
+      if (!hit) hit = occurrenceNear(source, selected, Math.max(0, start));
+      if (!hit) return null;
+      return selectionAnchorInStudentSource(cellId, {
+        cell_id: cellId,
+        substring: hit.substring,
+        occurrence: hit.occurrence,
+        range: [hit.start, hit.start + hit.substring.length],
+        target: "cell"
+      }, source, view.diff);
+    }
 
     if (ctype === "code" || ctype === "raw") {
       // No KaTeX in code/raw â plain text selection is trustworthy
@@ -4423,8 +5640,25 @@ async function makeHtmlSelfContained(html) {
       return null;
     }
 
-    // Markdown: always map via DOM projection + data-tex (never toString for substring)
+    // A selection wholly inside one rendered formula can retain the selected
+    // LaTeX fragment. Cross-formula/prose selections still use atomic formulas.
     const proj = collectDomProjection(root);
+    const startMath = closestTexMath(range.startContainer, root);
+    const endMath = closestTexMath(range.endContainer, root);
+    if (startMath && startMath === endMath) {
+      const partialMath = mapSelectedMathToSource(source, root, range, proj);
+      if (partialMath) {
+        return selectionAnchorInStudentSource(cellId, {
+          cell_id: cellId,
+          substring: partialMath.substring,
+          occurrence: partialMath.occurrence,
+          range: [partialMath.start, partialMath.start + partialMath.substring.length],
+          target: "cell"
+        }, source, view.diff);
+      }
+    }
+
+    // Markdown: map via DOM projection + data-tex (never toString for substring)
     const offs = selectionOffsetsInProjection(root, range, proj);
     if (offs.end <= offs.start) return null;
 
@@ -4438,6 +5672,23 @@ async function makeHtmlSelfContained(html) {
         range: [mapped.start, mapped.start + mapped.substring.length],
         target: "cell"
       }, source, view.diff);
+    }
+
+    // Firefox can expose a Range wholly inside KaTeX's MathML subtree whose
+    // element boundary cannot be converted back to a prose projection offset.
+    // The enclosing data-tex atom is authoritative, so retain at least that
+    // formula instead of silently declining to create the note.
+    if (selectionIntersectsMath(root, range)) {
+      const mathMapped = mapSelectedMathToSource(source, root, range, proj);
+      if (mathMapped) {
+        return selectionAnchorInStudentSource(cellId, {
+          cell_id: cellId,
+          substring: mathMapped.substring,
+          occurrence: mathMapped.occurrence,
+          range: [mathMapped.start, mathMapped.start + mathMapped.substring.length],
+          target: "cell"
+        }, source, view.diff);
+      }
     }
 
     // Last resort for non-math: soft wrappers (still not from toString of KaTeX)
@@ -4462,7 +5713,7 @@ async function makeHtmlSelfContained(html) {
   }
 
   function mapSelectionToOutput(cellId, outputIndex, root, range) {
-    const source = outputText(cellId, outputIndex);
+    const source = outputText(cellId, outputIndex) || syntheticOutputText(cellId);
     if (!source) return null;
 
     if (root.classList.contains("html-out")) {
@@ -4580,6 +5831,84 @@ async function makeHtmlSelfContained(html) {
   let pendingSelections = [];
   let pendingSelectionRanges = [];
   let pendingQueueRange = null;
+  let pendingContextEdit = null;
+  let anchorReselectState = null;
+  let fileContextActions = null;
+
+  function fileContextButton(label, action, className) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.dataset.fileContextAction = action;
+    if (className) button.className = className;
+    return button;
+  }
+
+  function ensureFileContextActions() {
+    if (fileContextActions || !selBar) return fileContextActions;
+    const root = document.createElement("div");
+    root.className = "file-context-actions";
+    root.innerHTML =
+      '<div class="file-context-separator"></div>' +
+      '<button type="button" class="file-context-edit" data-file-context-action="edit-note" hidden>Edit note</button>' +
+      '<div class="file-context-table">' +
+        '<div class="file-context-row" data-file-context-row="download"><span class="file-context-kind">Download</span><div class="file-context-cell file-context-html" data-file-context-slot="html-download"></div><div class="file-context-cell" data-file-context-slot="notes-download"></div><div class="file-context-cell" data-file-context-slot="html-settings-download"></div><div class="file-context-cell" data-file-context-slot="ipynb-download"></div></div>' +
+        '<div class="file-context-row" data-file-context-row="upload"><span class="file-context-kind">Upload</span><div class="file-context-cell file-context-html" data-file-context-slot="html-upload" aria-hidden="true"></div><div class="file-context-cell" data-file-context-slot="notes-upload"></div><div class="file-context-cell" data-file-context-slot="html-settings-upload"></div><div class="file-context-cell" data-file-context-slot="ipynb-upload"></div></div>' +
+      '</div>';
+    root.querySelector('[data-file-context-slot="html-download"]').appendChild(fileContextButton("HTML", "download-html", "primary"));
+    root.querySelector('[data-file-context-slot="html-settings-download"]').appendChild(fileContextButton("HTML settings", "download-html-settings"));
+    root.querySelector('[data-file-context-slot="html-settings-upload"]').appendChild(fileContextButton("HTML settings", "upload-html-settings"));
+    root.querySelector('[data-file-context-slot="notes-download"]').appendChild(fileContextButton("Notes", "download-notes"));
+    if (!notesLocked) {
+      root.querySelector('[data-file-context-slot="notes-upload"]').appendChild(fileContextButton("Notes", "upload-notes"));
+    }
+    const notebookDownloads = root.querySelector('[data-file-context-slot="ipynb-download"]');
+    if (state.baseNotebook) notebookDownloads.appendChild(fileContextButton("Base .ipynb", "download-base"));
+    notebookDownloads.appendChild(fileContextButton(state.baseNotebook ? "New .ipynb" : ".ipynb", "download-new"));
+    root.querySelector('[data-file-context-slot="ipynb-upload"]').appendChild(fileContextButton(".ipynb", "upload-notebook"));
+    root.addEventListener("click", function (event) {
+      const button = event.target.closest && event.target.closest("[data-file-context-action]");
+      if (!button) return;
+      const action = button.dataset.fileContextAction;
+      if (selBar) selBar.classList.remove("open");
+      if (action === "edit-note") {
+        if (pendingContextEdit && pendingContextEdit.note) {
+          openModal("edit", pendingContextEdit.note, { focusAnchor: pendingContextEdit.focusAnchor || 0 });
+        }
+      } else if (action === "download-base") downloadIpynb("base");
+      else if (action === "download-new") downloadIpynb("new");
+      else if (action === "download-html") downloadAsHtml();
+      else if (action === "download-html-settings") downloadHtmlExportSettings();
+      else if (action === "upload-html-settings") uploadHtmlExportSettings();
+      else if (action === "download-notes") downloadNotesJson();
+      else if (action === "upload-notes") {
+        const input = document.getElementById("notes-file-input");
+        if (input) { input.value = ""; input.click(); }
+      } else if (action === "upload-notebook") {
+        if (!requestHostFileAction("upload-notebook", { diff: !!state.baseNotebook })) {
+          alert("Open this HTML in the notebook viewer to replace its notebook.");
+        }
+      } else if (action === "html-settings") openHtmlExportSettings();
+      pendingContextEdit = null;
+    });
+    const htmlButton = root.querySelector('[data-file-context-action="download-html"]');
+    htmlButton.addEventListener("contextmenu", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (selBar) selBar.classList.remove("open");
+      openHtmlExportSettings();
+    });
+    selBar.appendChild(root);
+    fileContextActions = root;
+    return root;
+  }
+
+  function setFileContextEditTarget(target) {
+    pendingContextEdit = target || null;
+    const actions = ensureFileContextActions();
+    const button = actions && actions.querySelector(".file-context-edit");
+    if (button) button.hidden = !pendingContextEdit;
+  }
 
   function refreshPendingSelectionHighlights() {
     if (typeof CSS === "undefined" || !CSS.highlights || typeof Highlight === "undefined") return;
@@ -4606,6 +5935,7 @@ async function makeHtmlSelfContained(html) {
     // Note-comment selection?
     const noteBody = startEl.closest(".annotatable-note[data-note-body]");
     if (noteBody) {
+      if (!state.allowNoteAnchors) return null;
       const parentId = parseInt(noteBody.getAttribute("data-note-body"), 10);
       return mapSelectionToNoteComment(parentId, range);
     }
@@ -4626,23 +5956,75 @@ async function makeHtmlSelfContained(html) {
     return mapSelectionToSource(cellId, root, range);
   }
 
-  function showSelBar(ev) {
-    if (notesLocked || !selBar) return;
-    hideMultiAnchorHint();
-    if (attachPickActive || modalIsOpen() || placementModalIsOpen()) {
-      selBar.classList.remove("open");
-      return;
+  function caretRangeAtPoint(x, y) {
+    if (document.caretPositionFromPoint) {
+      const position = document.caretPositionFromPoint(x, y);
+      if (position && position.offsetNode) {
+        const range = document.createRange();
+        range.setStart(position.offsetNode, position.offset);
+        range.collapse(true);
+        return range;
+      }
     }
-    const info = getSelectionInfo();
-    if (!info) {
-      selBar.classList.remove("open");
-      pending = null;
-      return;
+    if (document.caretRangeFromPoint) return document.caretRangeFromPoint(x, y);
+    return null;
+  }
+
+  function sourceLineAtPoint(root, cellId, x, y) {
+    const source = studentSourceForCell(cellId);
+    const lines = source.length ? source.split("\n") : [""];
+    const point = caretRangeAtPoint(x, y);
+    if (point && root.contains(point.startContainer)) {
+      if (root.matches("pre.source.annotatable")) {
+        try {
+          const prefix = document.createRange();
+          prefix.selectNodeContents(root);
+          prefix.setEnd(point.startContainer, point.startOffset);
+          const displayOffset = prefix.toString().replace(/\r\n/g, "\n").replace(/\r/g, "\n").length;
+          const displaySource = diffViewForRoot(cellId, root).source;
+          return Math.min(lines.length - 1, selectionLineIndex(displaySource, displayOffset));
+        } catch (e) { /* fall through to geometry */ }
+      } else {
+        const projection = collectDomProjection(root);
+        const visibleOffset = boundaryToProjOffset(
+          projection,
+          root,
+          point.startContainer,
+          point.startOffset,
+          false
+        );
+        const cellProjection = state.cellProjections && state.cellProjections[String(cellId)];
+        if (cellProjection && cellProjection.v2s && cellProjection.v2s.length) {
+          const projectionIndex = Math.max(0, Math.min(cellProjection.v2s.length - 1, visibleOffset));
+          const sourceOffset = Math.max(0, Number(cellProjection.v2s[projectionIndex]) || 0);
+          return Math.min(lines.length - 1, selectionLineIndex(source, sourceOffset));
+        }
+        if (cellProjection && cellProjection.identity) {
+          return Math.min(lines.length - 1, selectionLineIndex(source, visibleOffset));
+        }
+      }
     }
-    pending = Object.assign({ color: DEFAULT_NOTE_COLOR, opacity: DEFAULT_NOTE_OPACITY, comment: "" }, info);
-    updateSelBarLabels();
-    selBar.classList.add("open");
-    const barWidth = selBar.offsetWidth || 360;
+    const rect = root.getBoundingClientRect();
+    if (!(rect.height > 0)) return 0;
+    const ratio = Math.max(0, Math.min(0.999999, (y - rect.top) / rect.height));
+    return Math.min(lines.length - 1, Math.floor(ratio * lines.length));
+  }
+
+  function contextAnchorInfoFromEvent(ev) {
+    const target = ev.target && ev.target.closest ? ev.target : null;
+    if (!target) return null;
+    if (!target.closest(".cells-stack, .cell-row")) return null;
+    return {
+      context_only: true,
+      color: DEFAULT_NOTE_COLOR,
+      opacity: DEFAULT_NOTE_OPACITY,
+      comment: ""
+    };
+  }
+
+  function positionSelBar(ev, fallbackWidth) {
+    if (!selBar) return;
+    const barWidth = selBar.offsetWidth || fallbackWidth || 360;
     const barHeight = selBar.offsetHeight || 56;
     const x = Math.max(8, Math.min(ev.clientX || 40, window.innerWidth - barWidth - 8));
     const y = Math.max(8, Math.min((ev.clientY || 40) + 8, window.innerHeight - barHeight - 40));
@@ -4650,28 +6032,135 @@ async function makeHtmlSelfContained(html) {
     selBar.style.top = y + "px";
   }
 
-  document.addEventListener("mouseup", function (ev) {
+  function showSelBar(ev) {
+    if (notesLocked || !selBar) return false;
+    hideMultiAnchorHint();
+    if (attachPickActive || modalIsOpen() || placementModalIsOpen()) {
+      selBar.classList.remove("open");
+      return false;
+    }
+    const info = getSelectionInfo();
+    if (!info) {
+      selBar.classList.remove("open");
+      pending = null;
+      return false;
+    }
+    pending = Object.assign({ color: DEFAULT_NOTE_COLOR, opacity: DEFAULT_NOTE_OPACITY, comment: "" }, info);
+    // A selection always owns this menu. Right-clicking selected text must show
+    // only the note actions, never the notebook/file actions beneath them.
+    selBar.classList.remove("context-anchor-menu", "file-context-menu");
+    const noteActions = document.getElementById("sel-bar-actions");
+    const reselectActions = document.getElementById("anchor-reselect-actions");
+    const reselectSelect = document.getElementById("anchor-reselect-select");
+    if (noteActions) noteActions.hidden = !!anchorReselectState;
+    if (reselectActions) reselectActions.hidden = !anchorReselectState;
+    if (reselectSelect && anchorReselectState) {
+      reselectSelect.textContent = anchorReselectState.operation === "add" ? "Add anchor" : "Select";
+    }
+    setFileContextEditTarget(null);
+    updateSelBarLabels();
+    selBar.classList.add("open");
+    positionSelBar(ev, 360);
+    return true;
+  }
+
+  let selectionPointerActive = false;
+  let selectionMenuTimer = null;
+  let selectionMenuPoint = { clientX: 40, clientY: 40 };
+
+  function selectionMenuPointFromRange() {
+    const selection = window.getSelection && window.getSelection();
+    if (!selection || selection.isCollapsed || !selection.rangeCount) return selectionMenuPoint;
+    const range = selection.getRangeAt(0);
+    let rect = null;
+    try {
+      const rects = range.getClientRects();
+      if (rects && rects.length) rect = rects[rects.length - 1];
+      if (!rect || !(rect.width || rect.height)) rect = range.getBoundingClientRect();
+    } catch (error) {}
+    if (!rect) return selectionMenuPoint;
+    return {
+      clientX: Math.max(8, Math.min(rect.right || rect.left || 40, window.innerWidth - 8)),
+      clientY: Math.max(8, Math.min(rect.bottom || rect.top || 40, window.innerHeight - 8))
+    };
+  }
+
+  function scheduleSelectionMenu(ev, delay) {
+    if (selectionMenuTimer) clearTimeout(selectionMenuTimer);
+    if (ev && Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY)) {
+      selectionMenuPoint = { clientX: ev.clientX, clientY: ev.clientY };
+    }
+    selectionMenuTimer = setTimeout(function () {
+      selectionMenuTimer = null;
+      if (selectionPointerActive) return;
+      const selection = window.getSelection && window.getSelection();
+      if (!selection || selection.isCollapsed || !selection.rangeCount) {
+        if (selBar && !selBar.classList.contains("file-context-menu")) {
+          selBar.classList.remove("open");
+          pending = null;
+        }
+        return;
+      }
+      showSelBar(selectionMenuPointFromRange());
+    }, delay == null ? 80 : delay);
+  }
+
+  // Mouseup alone misses keyboard selection, touch/pen selection, and some
+  // browser-native selection handles. Track pointer completion and also react
+  // to selectionchange once the browser has finalized the Range.
+  document.addEventListener("pointerdown", function (ev) {
+    if (ev.button === 2) return;
+    selectionPointerActive = true;
+    if (ev && Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY)) {
+      selectionMenuPoint = { clientX: ev.clientX, clientY: ev.clientY };
+    }
+  }, true);
+
+  document.addEventListener("pointerup", function (ev) {
+    selectionPointerActive = false;
+    if (ev.button === 2) return;
     if (ev.target.closest && (ev.target.closest(".sel-bar") || ev.target.closest(".modal-backdrop"))) return;
-    setTimeout(function () { showSelBar(ev); }, 10);
+    scheduleSelectionMenu(ev, 10);
+  }, true);
+
+  document.addEventListener("mouseup", function (ev) {
+    selectionPointerActive = false;
+    if (ev.button === 2) return;
+    if (ev.target.closest && (ev.target.closest(".sel-bar") || ev.target.closest(".modal-backdrop"))) return;
+    scheduleSelectionMenu(ev, 10);
   });
+
+  document.addEventListener("selectionchange", function () {
+    if (!selectionPointerActive) scheduleSelectionMenu(null, 80);
+  });
+
+  document.addEventListener("pointercancel", function () { selectionPointerActive = false; }, true);
+  window.addEventListener("blur", function () { selectionPointerActive = false; });
+
+  document.addEventListener("pointerdown", function (event) {
+    if (!selBar || !selBar.classList.contains("open")) return;
+    if (event.target.closest && event.target.closest(".sel-bar")) return;
+    selBar.classList.remove("open");
+  }, true);
 
   function updateSelBarLabels() {
     const collecting = pendingSelections.length > 0;
+    const contextMenu = !!(pending && pending.context_only);
     const count = document.getElementById("sel-bar-count");
     if (count) {
       count.hidden = !collecting;
       count.textContent = !collecting ? "" : (pendingSelections.length === 1 ? "1 anchor kept" : pendingSelections.length + " anchors kept");
     }
     if (btnMake) {
-      btnMake.textContent = collecting ? "Create the note" : "Make a note";
+      btnMake.textContent = contextMenu ? "Make a note" : (collecting ? "Create the note" : "Make a note");
       btnMake.title = collecting ? "Use the selected text as the last anchor and create the note" : "Create a note from the selected text";
     }
     if (btnSelectAnother) {
-      btnSelectAnother.textContent = collecting ? "Add another anchor" : "Select first anchor";
+      btnSelectAnother.textContent = collecting ? "Add another anchor" : "Select an anchor";
       btnSelectAnother.title = collecting ? "Keep the selected text as an anchor, then select another. This is not the last anchor." : "Keep the selected text as the first anchor, then select more";
     }
     if (btnAttachSel) {
-      btnAttachSel.textContent = collecting ? "Attach to a note" : "Attach to existing note";
+      btnAttachSel.textContent = contextMenu ? "Attach to existing note" : (collecting ? "Attach to a note" : "Attach to existing note");
       btnAttachSel.title = collecting ? "Use the selected text as the last anchor and add them to an existing note" : "Add the selected text to an existing note";
     }
   }
@@ -4685,8 +6174,10 @@ async function makeHtmlSelfContained(html) {
     }
     const hint = document.getElementById("sel-bar-multi-hint");
     const actions = document.getElementById("sel-bar-actions");
+    const reselectActions = document.getElementById("anchor-reselect-actions");
     if (hint) hint.hidden = true;
-    if (actions) actions.hidden = false;
+    if (actions) actions.hidden = !!anchorReselectState;
+    if (reselectActions) reselectActions.hidden = !anchorReselectState;
   }
 
   function showMultiAnchorHint() {
@@ -4716,6 +6207,10 @@ async function makeHtmlSelfContained(html) {
     if (!pending) return;
     if (intent === "attach-pick" && !notes().length) {
       alert("No existing notes to attach to. Make a note first.");
+      return;
+    }
+    if (pending.context_only) {
+      openPlacementModal(Object.assign({}, pending, { intent: intent }), null);
       return;
     }
     if (intent === "queue") rememberQueueRange();
@@ -4842,6 +6337,10 @@ async function makeHtmlSelfContained(html) {
   }
   const btnAttachMore = document.getElementById("btn-attach-note-more");
   if (btnAttachMore) btnAttachMore.addEventListener("click", attachExistingFromSelectionMore);
+  const anchorReselectSelect = document.getElementById("anchor-reselect-select");
+  const anchorReselectCancel = document.getElementById("anchor-reselect-cancel");
+  if (anchorReselectSelect) anchorReselectSelect.addEventListener("click", selectAnchorReselectFromSelection);
+  if (anchorReselectCancel) anchorReselectCancel.addEventListener("click", cancelAnchorReselect);
   updateSelBarLabels();
   if (btnBetweenAbove) btnBetweenAbove.style.display = "none";
   if (btnBetweenBelow) btnBetweenBelow.style.display = "none";
@@ -4859,14 +6358,146 @@ async function makeHtmlSelfContained(html) {
   const fieldOpacityVal = document.getElementById("note-opacity-val");
   const fieldHeader = document.getElementById("note-header");
   const fieldComment = document.getElementById("note-comment");
-  const fieldPreview = document.getElementById("note-preview");
-  const fieldOcc = document.getElementById("note-occurrence");
+  const modalPasteNote = document.getElementById("modal-paste-note");
   let editId = null;
   let attachTargetId = null;
   let attachPickActive = false;
   let attachPickPending = null;
   let modalBaseData = null;
   let modalColorMode = null;
+
+  let noteClipboardMessageTimer = null;
+  function showNoteClipboardMessage(message, kind) {
+    let status = document.getElementById("note-clipboard-status");
+    if (!status) {
+      status = document.createElement("div");
+      status.id = "note-clipboard-status";
+      status.className = "note-clipboard-status";
+      status.setAttribute("role", "status");
+      status.setAttribute("aria-live", "polite");
+      document.body.appendChild(status);
+    }
+    status.textContent = message;
+    status.dataset.kind = kind || "success";
+    status.classList.add("open");
+    if (noteClipboardMessageTimer) clearTimeout(noteClipboardMessageTimer);
+    noteClipboardMessageTimer = setTimeout(function () { status.classList.remove("open"); }, 2400);
+  }
+
+  function writeClipboardText(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      return navigator.clipboard.writeText(text);
+    }
+    return new Promise(function (resolve, reject) {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      try {
+        if (!document.execCommand("copy")) throw new Error("copy command was rejected");
+        resolve();
+      } catch (error) { reject(error); }
+      area.remove();
+    });
+  }
+
+  function copyNoteToClipboard(note, includeAnchors) {
+    return writeClipboardText(serializeNoteClipboard(note, includeAnchors)).then(function () {
+      showNoteClipboardMessage(includeAnchors ? "Copied note with anchors" : "Copied note fields");
+    }, function () {
+      showNoteClipboardMessage("Could not access the clipboard", "error");
+    });
+  }
+
+  function applyClipboardNoteToModal(parsed) {
+    if (!parsed || !parsed.note) return false;
+    const note = parsed.note;
+    if (fieldHeader) fieldHeader.value = note.header || "";
+    if (fieldComment) fieldComment.value = note.comment || "";
+    if (fieldColor && note.color) fieldColor.value = safeHexColor(note.color);
+    if (note.color_mode === "manual" || note.color_mode === "auto") setModalColorMode(note.color_mode);
+    else if (note.color) setModalColorMode("manual");
+    if (fieldOpacity && note.opacity != null) {
+      fieldOpacity.value = String(noteOpacity({ opacity: note.opacity }));
+      syncOpacityLabel();
+    }
+    showNoteClipboardMessage(parsed.anchorsIncluded
+      ? "Pasted note fields; current anchors kept"
+      : "Pasted note fields");
+    return true;
+  }
+
+  function pasteClipboardNoteOnNotebook(parsed) {
+    if (notesLocked) {
+      showNoteClipboardMessage("Notes are read-only", "error");
+      return false;
+    }
+    if (!parsed || !parsed.note || !parsed.anchorsIncluded || !parsed.note.anchors.length) {
+      showNoteClipboardMessage("This copy has no anchors; paste it into an open note editor", "error");
+      return false;
+    }
+    const maxId = notes().reduce(function (m, n) { return Math.max(m, Number(n.note_id) || 0); }, -1);
+    const restored = restoreClipboardAnchorLocations(parsed.note);
+    const note = normalizeNote(Object.assign({}, restored, { note_id: maxId + 1 }), maxId + 1);
+    resolveNotesCellIds([note]);
+    const unresolved = (note.anchors || []).filter(function (anchor) { return !clipboardAnchorIsPasteable(anchor); });
+    if (unresolved.length) {
+      showNoteClipboardMessage("Could not paste note: " + unresolved.length +
+        (unresolved.length === 1 ? " anchor does" : " anchors do") + " not match this notebook", "error");
+      return false;
+    }
+    notes().push(note);
+    persistAndRefresh();
+    showNoteClipboardMessage("Pasted note with anchors");
+    return true;
+  }
+
+  function handleNoteClipboardText(text) {
+    const parsed = parseNoteClipboardText(text);
+    if (!parsed) return false;
+    if (modalIsOpen()) return applyClipboardNoteToModal(parsed);
+    return pasteClipboardNoteOnNotebook(parsed);
+  }
+
+  document.body.addEventListener("click", function (ev) {
+    const button = ev.target.closest && ev.target.closest("button[data-copy-note]");
+    if (!button) return;
+    const card = button.closest(".note-card[data-note]");
+    if (!card) return;
+    const id = parseInt(card.getAttribute("data-note"), 10);
+    const note = notes().find(function (item) { return item.note_id === id; });
+    if (!note) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    copyNoteToClipboard(note, button.getAttribute("data-copy-note") === "anchors");
+  });
+
+  document.addEventListener("paste", function (ev) {
+    const text = ev.clipboardData && ev.clipboardData.getData("text/plain");
+    if (!text || !parseNoteClipboardText(text)) return;
+    if (!modalIsOpen()) {
+      const target = ev.target;
+      const tag = (target && target.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "textarea" || (target && target.isContentEditable)) return;
+    }
+    ev.preventDefault();
+    handleNoteClipboardText(text);
+  });
+
+  if (modalPasteNote) modalPasteNote.addEventListener("click", function () {
+    if (!navigator.clipboard || typeof navigator.clipboard.readText !== "function") {
+      showNoteClipboardMessage("Use Ctrl/Cmd+V to paste a copied note", "error");
+      return;
+    }
+    navigator.clipboard.readText().then(function (text) {
+      if (!handleNoteClipboardText(text)) showNoteClipboardMessage("Clipboard does not contain a copied note", "error");
+    }, function () {
+      showNoteClipboardMessage("Use Ctrl/Cmd+V to paste a copied note", "error");
+    });
+  });
 
   function setModalColorMode(mode) {
     modalColorMode = mode === "manual" ? "manual" : (mode === "auto" ? "auto" : null);
@@ -4904,6 +6535,157 @@ async function makeHtmlSelfContained(html) {
   const placeAbove = document.getElementById("note-place-above");
   const placeBelow = document.getElementById("note-place-below");
   const attachPickBanner = document.getElementById("attach-pick-banner");
+
+  function captureAnchorReselectDraft() {
+    return {
+      color: fieldColor ? fieldColor.value : DEFAULT_NOTE_COLOR,
+      colorMode: modalColorMode,
+      opacity: fieldOpacity ? fieldOpacity.value : "1",
+      header: fieldHeader ? fieldHeader.value : "",
+      comment: fieldComment ? fieldComment.value : ""
+    };
+  }
+
+  function restoreAnchorReselectDraft(draft) {
+    if (!draft) return;
+    if (fieldColor) fieldColor.value = draft.color || DEFAULT_NOTE_COLOR;
+    setModalColorMode(draft.colorMode);
+    if (fieldOpacity) {
+      fieldOpacity.value = draft.opacity != null ? String(draft.opacity) : "1";
+      syncOpacityLabel();
+    }
+    if (fieldHeader) fieldHeader.value = draft.header || "";
+    if (fieldComment) fieldComment.value = draft.comment || "";
+  }
+
+  function showAnchorReselectPrompt() {
+    if (!anchorReselectState) return;
+    document.body.classList.add("anchor-reselect-mode");
+    if (attachPickBanner) {
+      attachPickBanner.textContent = anchorReselectState.operation === "add"
+        ? "Select text to add an anchor · Right-click for anchor types · Esc to cancel"
+        : "Select text to replace the anchor · Right-click for anchor types · Esc to cancel";
+      attachPickBanner.hidden = false;
+    }
+  }
+
+  function hideAnchorReselectPrompt() {
+    if (attachPickBanner) attachPickBanner.hidden = true;
+  }
+
+  function clearAnchorReselectSelection() {
+    pending = null;
+    if (selBar) selBar.classList.remove("open");
+    const selection = window.getSelection && window.getSelection();
+    if (selection && selection.removeAllRanges) selection.removeAllRanges();
+  }
+
+  function reopenAnchorReselectEditor(active, focusAnchor) {
+    if (!active) return;
+    const note = notes().find(function (item) { return item.note_id === active.noteId; });
+    if (!note) return;
+    openModal("edit", note, {
+      focusAnchor: focusAnchor != null ? focusAnchor : active.anchorIndex
+    });
+    restoreAnchorReselectDraft(active.draft);
+  }
+
+  function endAnchorReselect(reopenEditor) {
+    const active = anchorReselectState;
+    anchorReselectState = null;
+    document.body.classList.remove("anchor-reselect-mode");
+    hideAnchorReselectPrompt();
+    clearAnchorReselectSelection();
+    const actions = document.getElementById("sel-bar-actions");
+    const reselectActions = document.getElementById("anchor-reselect-actions");
+    if (actions) actions.hidden = false;
+    if (reselectActions) reselectActions.hidden = true;
+    if (reopenEditor) reopenAnchorReselectEditor(active, active.returnFocusAnchor);
+  }
+
+  function beginAnchorReselect(noteId, anchorIndex) {
+    const note = notes().find(function (item) { return item.note_id === noteId; });
+    const norm = note && normalizeNote(note, note.note_id);
+    if (!norm || !norm.anchors || anchorIndex < 0 || anchorIndex >= norm.anchors.length) return;
+    const draft = captureAnchorReselectDraft();
+    closeModal();
+    anchorReselectState = {
+      operation: "reselect",
+      noteId: noteId,
+      anchorIndex: anchorIndex,
+      returnFocusAnchor: focusAnchorIndex,
+      draft: draft
+    };
+    clearAnchorReselectSelection();
+    showAnchorReselectPrompt();
+  }
+
+  function beginAnchorAdd(noteId) {
+    const note = notes().find(function (item) { return item.note_id === noteId; });
+    const norm = note && normalizeNote(note, note.note_id);
+    if (!norm || !norm.anchors) return;
+    const draft = captureAnchorReselectDraft();
+    const returnFocusAnchor = focusAnchorIndex;
+    closeModal();
+    anchorReselectState = {
+      operation: "add",
+      noteId: noteId,
+      anchorIndex: norm.anchors.length,
+      returnFocusAnchor: returnFocusAnchor,
+      draft: draft
+    };
+    clearAnchorReselectSelection();
+    showAnchorReselectPrompt();
+  }
+
+  function cancelAnchorReselect() {
+    if (!anchorReselectState) return;
+    endAnchorReselect(true);
+  }
+
+  function completeAnchorReselect(anchor) {
+    if (!anchorReselectState || !anchor) return;
+    const active = anchorReselectState;
+    const note = notes().find(function (item) { return item.note_id === active.noteId; });
+    if (!note) {
+      endAnchorReselect(false);
+      return;
+    }
+    const replacement = buildAnchorFromPlacement(anchor, anchor.placement || "selection");
+    if (!replacement || replacement.error) {
+      alert((replacement && replacement.error) || "Could not select this anchor.");
+      return;
+    }
+    if (replacement.target === "note" && replacement.parent_note_id === active.noteId) {
+      alert("A note cannot use its own comment as an anchor.");
+      return;
+    }
+    const norm = normalizeNote(note, note.note_id);
+    if (!norm.anchors) {
+      endAnchorReselect(false);
+      return;
+    }
+    let focusAnchor = active.anchorIndex;
+    if (active.operation === "add") {
+      focusAnchor = norm.anchors.length;
+      norm.anchors.push(normalizeAnchorToNewNotebook(replacement));
+    } else {
+      if (active.anchorIndex < 0 || active.anchorIndex >= norm.anchors.length) {
+        endAnchorReselect(false);
+        return;
+      }
+      norm.anchors[active.anchorIndex] = normalizeAnchorToNewNotebook(replacement);
+    }
+    replaceNoteInPlace(note, norm);
+    endAnchorReselect(false);
+    persistAndRefresh();
+    reopenAnchorReselectEditor(active, focusAnchor);
+  }
+
+  function selectAnchorReselectFromSelection() {
+    if (!anchorReselectState || !pending) return;
+    completeAnchorReselect(pending);
+  }
 
   function setAttachModeUI(isAttach, isEdit) {
     if (modeRow) modeRow.style.display = isEdit ? "none" : "flex";
@@ -4969,11 +6751,6 @@ async function makeHtmlSelfContained(html) {
         setPlacementUI("selection");
         return false;
       }
-      fieldPreview.textContent = built.side === "above"
-        ? "Between cells, in the gap above this cell"
-        : "Between cells, in the gap below this cell";
-      fieldOcc.value = "0";
-      fieldOcc.disabled = true;
       backdrop.dataset.cellId = String(built.cell_id != null ? built.cell_id : "");
       backdrop.dataset.substring = "";
       backdrop.dataset.target = "between_cells";
@@ -4982,6 +6759,7 @@ async function makeHtmlSelfContained(html) {
       backdrop.dataset.afterLine = "";
       backdrop.dataset.side = built.side === "above" ? "above" : "below";
       backdrop.dataset.line = built.line != null ? String(built.line) : "";
+      renderPendingAnchors(modalBaseData, placement);
       return true;
     }
     if (placement === "above" || placement === "below") {
@@ -5016,11 +6794,6 @@ async function makeHtmlSelfContained(html) {
         // Recompute after_line from side using selection line when possible
         const recomputed = betweenLinesFromOffset(cellId, source, offset, placement);
         const use = recomputed.error ? info : recomputed;
-        const sideLbl = use.side === "above" ? "above" : "below";
-        fieldPreview.textContent =
-          (sideLbl === "above" ? "Above this line" : sideLbl === "below" ? "Below this line" : "Between lines (" + sideLbl + ")") + ", after L" + (use.after_line != null ? use.after_line : 0);
-        fieldOcc.value = "0";
-        fieldOcc.disabled = true;
         backdrop.dataset.cellId = String(use.cell_id != null ? use.cell_id : "");
         backdrop.dataset.substring = "";
         backdrop.dataset.target = "between_lines";
@@ -5028,6 +6801,7 @@ async function makeHtmlSelfContained(html) {
         backdrop.dataset.outputIndex = "";
         backdrop.dataset.afterLine = use.after_line != null ? String(use.after_line) : "";
         backdrop.dataset.side = use.side === "above" || use.side === "below" ? use.side : "";
+        renderPendingAnchors(modalBaseData, placement);
         return true;
       }
       const info = betweenLinesFromOffset(cellId, source, offset, placement);
@@ -5036,11 +6810,6 @@ async function makeHtmlSelfContained(html) {
         setPlacementUI("selection");
         return false;
       }
-      const sideLbl = info.side === "above" ? "above" : "below";
-      fieldPreview.textContent =
-        (sideLbl === "above" ? "Above this line" : sideLbl === "below" ? "Below this line" : "Between lines (" + sideLbl + ")") + ", after L" + (info.after_line != null ? info.after_line : 0);
-      fieldOcc.value = "0";
-      fieldOcc.disabled = true;
       backdrop.dataset.cellId = String(info.cell_id != null ? info.cell_id : "");
       backdrop.dataset.substring = "";
       backdrop.dataset.target = "between_lines";
@@ -5048,13 +6817,11 @@ async function makeHtmlSelfContained(html) {
       backdrop.dataset.outputIndex = "";
       backdrop.dataset.afterLine = info.after_line != null ? String(info.after_line) : "";
       backdrop.dataset.side = info.side === "above" || info.side === "below" ? info.side : "";
+      renderPendingAnchors(modalBaseData, placement);
       return true;
     }
     // selection (highlight / nested / output)
     const data = modalBaseData;
-    fieldPreview.textContent = data.substring || "";
-    fieldOcc.value = String(data.occurrence || 0);
-    fieldOcc.disabled = false;
     backdrop.dataset.cellId = String(data.cell_id != null ? data.cell_id : "");
     backdrop.dataset.substring = data.substring || "";
     backdrop.dataset.target = data.target || "cell";
@@ -5064,6 +6831,7 @@ async function makeHtmlSelfContained(html) {
     backdrop.dataset.side = "";
     backdrop.dataset.startCellId = data.start_cell_id != null ? String(data.start_cell_id) : "";
     backdrop.dataset.endCellId = data.end_cell_id != null ? String(data.end_cell_id) : "";
+    renderPendingAnchors(modalBaseData, placement);
     return true;
   }
 
@@ -5124,6 +6892,8 @@ async function makeHtmlSelfContained(html) {
   const placeOnlyBelow = document.getElementById("place-only-below");
   const placeOnlyCellAbove = document.getElementById("place-only-cell-above");
   const placeOnlyCellBelow = document.getElementById("place-only-cell-below");
+  let placeOnlyBetweenLines = document.getElementById("place-only-between-lines");
+  let placeOnlyBetweenCells = document.getElementById("place-only-between-cells");
   const placeOnlyCellRange = document.getElementById("place-only-cell-range");
   const cellRangePickBanner = document.getElementById("cell-range-pick-banner");
   const placementPreview = document.getElementById("placement-preview");
@@ -5133,8 +6903,65 @@ async function makeHtmlSelfContained(html) {
   let cellRangePickActive = false;
   let cellRangePickStartId = null;
   let cellRangePickContext = null;
+  let gapPickActive = false;
+  let gapPickKind = null;
+  let gapPickContext = null;
+  let gapPickPreview = null;
+  let gapPickTargetRefreshFrame = null;
+
+  function ensureContextPlacementChoices() {
+    const grid = document.getElementById("placement-only-row");
+    if (!grid) return;
+    [placeOnlyAbove, placeOnlyBelow, placeOnlyCellAbove, placeOnlyCellBelow].forEach(function (input) {
+      const label = input && input.closest ? input.closest("label") : null;
+      if (label) label.classList.add("placement-direction-option");
+    });
+    function ensureChoice(input, id, value, text) {
+      if (input) {
+        const existingLabel = input.closest && input.closest("label");
+        if (existingLabel) existingLabel.classList.add("placement-context-option");
+        return input;
+      }
+      const label = document.createElement("label");
+      label.className = "placement-context-option";
+      const created = document.createElement("input");
+      created.type = "radio";
+      created.name = "placement-only";
+      created.id = id;
+      created.value = value;
+      label.appendChild(created);
+      label.appendChild(document.createTextNode(" " + text));
+      const rangeLabel = placeOnlyCellRange && placeOnlyCellRange.closest
+        ? placeOnlyCellRange.closest("label")
+        : null;
+      grid.insertBefore(label, rangeLabel || null);
+      return created;
+    }
+    placeOnlyBetweenLines = ensureChoice(placeOnlyBetweenLines, "place-only-between-lines", "between-lines", "In-between-lines");
+    placeOnlyBetweenCells = ensureChoice(placeOnlyBetweenCells, "place-only-between-cells", "between-cells", "In-between-cells");
+    const rangeLabel = placeOnlyCellRange && placeOnlyCellRange.closest ? placeOnlyCellRange.closest("label") : null;
+    if (rangeLabel) {
+      const textNode = Array.prototype.slice.call(rangeLabel.childNodes).find(function (node) { return node.nodeType === 3; });
+      if (textNode) textNode.nodeValue = " Cells range";
+    }
+  }
+
+  ensureContextPlacementChoices();
+
+  function setContextPlacementChoiceVisibility(fromContextMenu) {
+    [placeOnlyAbove, placeOnlyBelow, placeOnlyCellAbove, placeOnlyCellBelow].forEach(function (input) {
+      const label = input && input.closest ? input.closest("label") : null;
+      if (label) label.style.display = fromContextMenu ? "none" : "";
+    });
+    [placeOnlyBetweenLines, placeOnlyBetweenCells].forEach(function (input) {
+      const label = input && input.closest ? input.closest("label") : null;
+      if (label) label.style.display = fromContextMenu ? "inline-flex" : "none";
+    });
+  }
 
   function placementOnlyValue() {
+    if (placeOnlyBetweenLines && placeOnlyBetweenLines.checked) return "between-lines";
+    if (placeOnlyBetweenCells && placeOnlyBetweenCells.checked) return "between-cells";
     if (placeOnlyCellRange && placeOnlyCellRange.checked) return "cell-range";
     if (placeOnlyCellAbove && placeOnlyCellAbove.checked) return "cell-above";
     if (placeOnlyCellBelow && placeOnlyCellBelow.checked) return "cell-below";
@@ -5162,6 +6989,19 @@ async function makeHtmlSelfContained(html) {
   }
 
   function buildAnchorFromPlacement(info, placement) {
+    if (info && info.picked_direct && info.target === "between_lines") {
+      return {
+        target: "between_lines", cell_id: info.cell_id, after_line: info.after_line,
+        line_range: Array.isArray(info.line_range) ? info.line_range.slice(0, 2) : null,
+        side: info.side === "above" ? "above" : "below", substring: "", occurrence: 0
+      };
+    }
+    if (info && info.picked_direct && info.target === "between_cells") {
+      return {
+        target: "between_cells", cell_id: info.cell_id,
+        side: info.side === "above" ? "above" : "below", substring: "", occurrence: 0
+      };
+    }
     if (info && info.target === "cell_range") {
       return {
         target: "cell_range",
@@ -5231,6 +7071,14 @@ async function makeHtmlSelfContained(html) {
   function syncPlacementPreview() {
     if (!placementPending || !placementPreview) return;
     const placement = placementOnlyValue();
+    if (placement === "between-lines") {
+      placementPreview.textContent = "Continue, then click the gap between two lines. The top and bottom edges of a cell are also available.";
+      return;
+    }
+    if (placement === "between-cells") {
+      placementPreview.textContent = "Continue, then click the gap between two cells. The top and bottom edges of the notebook are also available.";
+      return;
+    }
     if (placement === "cell-range") {
       placementPreview.textContent = "Choose the first and last included cells after continuing.";
       return;
@@ -5245,21 +7093,60 @@ async function makeHtmlSelfContained(html) {
         ? "Between cells, in the gap above this cell"
         : "Between cells, in the gap below this cell";
     } else if (a.target === "between_lines") {
-      const sideLbl = a.side === "above" ? "above" : "below";
-      const edge =
-        a.after_line < 0 ? " (cell top)" :
-        (function () {
-          const src = cellSource(a.cell_id);
-          const lc = src.length ? src.split("\n").length : 1;
-          return a.after_line >= lc - 1 ? " (cell bottom)" : "";
-        })();
-      placementPreview.textContent =
-        (sideLbl === "above" ? "Above this line" : sideLbl === "below" ? "Below this line" : "Between lines (" + sideLbl + ")") + ", after L" + a.after_line + edge;
+      renderBetweenLinesPlacementPreview(a);
     } else {
       placementPreview.textContent = a.substring
         ? ('"' + truncatePreview(a.substring, 80) + '"')
         : "(selection)";
     }
+  }
+
+  function renderBetweenLinesPlacementPreview(anchor) {
+    if (!placementPreview) return;
+    const source = studentSourceForCell(anchor.cell_id);
+    const lines = source.length ? source.split("\n") : [""];
+    const afterLine = Math.max(-1, Math.min(lines.length - 1, Number(anchor.after_line) || 0));
+    let first = Math.max(0, afterLine - 1);
+    if (afterLine < 0) first = 0;
+    if (afterLine >= lines.length - 1) first = Math.max(0, lines.length - 3);
+    const last = Math.min(lines.length - 1, first + 2);
+    placementPreview.textContent = "";
+
+    const codePreview = document.createElement("div");
+    codePreview.className = "between-lines-preview";
+    function appendGap() {
+      const gap = document.createElement("div");
+      gap.className = "between-lines-preview-gap";
+      const label = document.createElement("span");
+      label.textContent = "Note anchor";
+      gap.appendChild(label);
+      codePreview.appendChild(gap);
+    }
+    for (let i = first; i <= last; i++) {
+      if (afterLine === i - 1) appendGap();
+      const row = document.createElement("div");
+      row.className = "between-lines-preview-line";
+      const number = document.createElement("span");
+      number.className = "between-lines-preview-number";
+      number.textContent = String(i + 1);
+      const code = document.createElement("code");
+      code.className = "between-lines-preview-code";
+      code.textContent = lines[i] || " ";
+      row.appendChild(number);
+      row.appendChild(code);
+      codePreview.appendChild(row);
+    }
+    if (afterLine === last && last === lines.length - 1) appendGap();
+    placementPreview.appendChild(codePreview);
+
+    const summary = document.createElement("p");
+    summary.className = "between-lines-preview-summary";
+    summary.textContent = afterLine < 0
+      ? "The anchor will sit before line 1, at the top of the cell."
+      : (afterLine >= lines.length - 1
+        ? "The anchor will sit after line " + lines.length + ", at the bottom of the cell."
+        : "The anchor will sit between lines " + (afterLine + 1) + " and " + (afterLine + 2) + ".");
+    placementPreview.appendChild(summary);
   }
 
   function openPlacementModal(info, note) {
@@ -5271,24 +7158,47 @@ async function makeHtmlSelfContained(html) {
     const attachLine = document.getElementById("placement-attach-line");
     const scope = document.getElementById("placement-scope");
     const confirmBtn = document.getElementById("placement-confirm");
-    if (title) title.textContent = "Other anchor types";
+    const fromContextMenu = !!(placementPending && placementPending.context_only);
+    setContextPlacementChoiceVisibility(fromContextMenu);
+    if (title) {
+      if (!fromContextMenu) title.textContent = "Other anchor types";
+      else if (placementPending.intent === "reselect") {
+        title.textContent = anchorReselectState && anchorReselectState.operation === "add"
+          ? "Add anchor"
+          : "Reselect anchor";
+      }
+      else if (placementPending.intent === "queue") title.textContent = "Select an anchor";
+      else if (placementPending.intent === "attach-pick") title.textContent = "Attach to existing note";
+      else title.textContent = "Make a note";
+    }
     if (placementAttachLabel) placementAttachLabel.textContent = note ? noteLabel(note) : "";
     if (attachLine) attachLine.hidden = !note;
-    const allowBetween = !(info && (info.target === "note" || info.target === "output"));
+    const allowBetween = fromContextMenu || !(info && (info.target === "note" || info.target === "output"));
     if (scope) {
       scope.hidden = false;
       scope.textContent = allowBetween
-        ? "Above this line and below this line sit in the gap around that line. Above this cell and below this cell sit in the gap between cells."
+        ? (fromContextMenu
+          ? "Choose the anchor type. You will place it in the notebook in the next step."
+          : "Above this line and below this line sit in the gap around that line. Above this cell and below this cell sit in the gap between cells.")
         : "These anchor types need a selection inside a code or markdown cell.";
     }
     if (confirmBtn) {
-      confirmBtn.textContent = note ? "Attach" : (placementPending.intent === "queue" ? "Keep anchor" : "Continue");
+      confirmBtn.textContent = note ? "Attach"
+        : (placementPending.intent === "queue" ? "Keep anchor" : "Continue");
       confirmBtn.disabled = !allowBetween;
     }
     if (placeOnlySelection) placeOnlySelection.checked = !allowBetween;
+    if (placeOnlyBetweenLines) {
+      placeOnlyBetweenLines.disabled = !fromContextMenu;
+      placeOnlyBetweenLines.checked = fromContextMenu;
+    }
+    if (placeOnlyBetweenCells) {
+      placeOnlyBetweenCells.disabled = !fromContextMenu;
+      placeOnlyBetweenCells.checked = false;
+    }
     if (placeOnlyAbove) {
       placeOnlyAbove.disabled = !allowBetween;
-      placeOnlyAbove.checked = allowBetween;
+      placeOnlyAbove.checked = allowBetween && !fromContextMenu;
     }
     if (placeOnlyBelow) {
       placeOnlyBelow.disabled = !allowBetween;
@@ -5308,19 +7218,239 @@ async function makeHtmlSelfContained(html) {
     }
     syncPlacementPreview();
     if (placementBackdrop) placementBackdrop.classList.add("open");
+    if (placementBackdrop) placementBackdrop.classList.toggle("context-anchor-types", fromContextMenu);
+    if (placementPending.intent === "reselect") hideAnchorReselectPrompt();
     selBar.classList.remove("open");
   }
 
   function closePlacementModal() {
     if (placementBackdrop) placementBackdrop.classList.remove("open");
+    if (placementBackdrop) placementBackdrop.classList.remove("context-anchor-types");
     placementPending = null;
     placementTargetId = null;
     pendingQueueRange = null;
+    if (anchorReselectState) showAnchorReselectPrompt();
   }
 
   function placementModalIsOpen() {
     return !!(placementBackdrop && placementBackdrop.classList.contains("open"));
   }
+
+  function endGapPickMode() {
+    gapPickActive = false;
+    gapPickKind = null;
+    gapPickContext = null;
+    document.body.classList.remove("anchor-gap-pick-mode");
+    document.querySelectorAll(".anchor-line-gap-target").forEach(function (target) {
+      target.remove();
+    });
+    if (gapPickTargetRefreshFrame != null) {
+      window.cancelAnimationFrame(gapPickTargetRefreshFrame);
+      gapPickTargetRefreshFrame = null;
+    }
+    if (gapPickPreview) gapPickPreview.remove();
+    gapPickPreview = null;
+    if (cellRangePickBanner) cellRangePickBanner.hidden = true;
+    if (anchorReselectState) showAnchorReselectPrompt();
+  }
+
+  function buildLineGapPickTargets() {
+    document.querySelectorAll(".anchor-line-gap-target").forEach(function (target) {
+      target.remove();
+    });
+    if (!gapPickActive || gapPickKind !== "between-lines") return;
+    document.querySelectorAll("pre.source.annotatable, .md-rendered.annotatable").forEach(function (root) {
+      if (!diffRootIsVisible(root)) return;
+      const rootRect = root.getBoundingClientRect();
+      if (!rootRect.width || !rootRect.height) return;
+      const section = root.closest("section.cell");
+      if (!section) return;
+      const cellId = section.getAttribute("data-cell-id") || section.getAttribute("data-cell");
+      const targetCell = newNotebookTargetForCell(cellId);
+      const anchorCellId = targetCell ? targetCell.cellId : cellId;
+      const source = studentSourceForCell(cellId);
+      const lineCount = source.length ? source.split("\n").length : 1;
+      const view = diffViewForRoot(cellId, root);
+      const displaySource = view.source;
+      for (let afterLine = -1; afterLine < lineCount; afterLine++) {
+        const displayAfterLine = view.diff
+          ? rightAfterLineToDisplay(cellId, displaySource, view.diff, afterLine)
+          : afterLine;
+        const top = rootRect.top + gapTopRelativeToRoot(root, displaySource, displayAfterLine);
+        const target = document.createElement("div");
+        target.className = "anchor-line-gap-target";
+        target.setAttribute("data-cell-id", String(anchorCellId));
+        target.setAttribute("data-after-line", String(afterLine));
+        target.setAttribute("data-line-count", String(lineCount));
+        target.setAttribute("aria-label", afterLine < 0
+          ? "Place note before the first line"
+          : (afterLine === lineCount - 1 ? "Place note after the last line" : "Place note between lines"));
+        target.style.left = rootRect.left + "px";
+        target.style.width = rootRect.width + "px";
+        target.style.top = top + "px";
+        document.body.appendChild(target);
+      }
+    });
+  }
+
+  function scheduleLineGapPickTargets() {
+    if (!gapPickActive || gapPickKind !== "between-lines" || gapPickTargetRefreshFrame != null) return;
+    gapPickTargetRefreshFrame = window.requestAnimationFrame(function () {
+      gapPickTargetRefreshFrame = null;
+      buildLineGapPickTargets();
+    });
+  }
+
+  function beginGapPickMode(kind, context) {
+    endGapPickMode();
+    gapPickActive = true;
+    gapPickKind = kind;
+    gapPickContext = context;
+    if (context && context.intent === "reselect") hideAnchorReselectPrompt();
+    document.body.classList.add("anchor-gap-pick-mode");
+    gapPickPreview = document.createElement("div");
+    gapPickPreview.className = "anchor-gap-pick-preview";
+    gapPickPreview.hidden = true;
+    document.body.appendChild(gapPickPreview);
+    if (kind === "between-lines") buildLineGapPickTargets();
+    if (cellRangePickBanner) {
+      cellRangePickBanner.textContent = kind === "between-lines"
+        ? "Click a gap between lines · Cell top and bottom are selectable · Esc to cancel"
+        : "Click near a cell edge to choose the gap · Notebook top and bottom are selectable · Esc to cancel";
+      cellRangePickBanner.hidden = false;
+    }
+    if (selBar) selBar.classList.remove("open");
+  }
+
+  function gapAnchorAtEvent(ev) {
+    if (gapPickKind === "between-lines") {
+      const target = ev.target && ev.target.closest ? ev.target : null;
+      const gapTarget = target && target.closest(".anchor-line-gap-target");
+      if (!gapTarget) return null;
+      const afterLine = parseInt(gapTarget.getAttribute("data-after-line"), 10);
+      const lineCount = parseInt(gapTarget.getAttribute("data-line-count"), 10) || 1;
+      const anchorCellId = gapTarget.getAttribute("data-cell-id");
+      const targetRect = gapTarget.getBoundingClientRect();
+      return {
+        anchor: {
+          target: "between_lines", cell_id: anchorCellId, after_line: afterLine,
+          line_range: [Math.max(0, afterLine), Math.min(lineCount, Math.max(0, afterLine) + 1)],
+          side: afterLine < 0 ? "above" : "below", substring: "", occurrence: 0,
+          picked_direct: true, context_only: true
+        },
+        rect: { left: targetRect.left, width: targetRect.width, top: targetRect.top + targetRect.height / 2 }
+      };
+    }
+    const target = ev.target && ev.target.closest ? ev.target : null;
+    let row = target && target.closest(".cell-row[data-cell-id]");
+    let forcedSide = null;
+    if (!row) {
+      const stack = target && target.closest(".cells-stack");
+      const rows = stack ? Array.prototype.slice.call(stack.querySelectorAll(":scope > .cell-row[data-cell-id]")) : [];
+      let bestDistance = Infinity;
+      rows.forEach(function (candidate) {
+        if (getComputedStyle(candidate).display === "none") return;
+        const rect = candidate.getBoundingClientRect();
+        const topDistance = Math.abs(ev.clientY - rect.top);
+        const bottomDistance = Math.abs(ev.clientY - rect.bottom);
+        if (topDistance < bestDistance) {
+          bestDistance = topDistance;
+          row = candidate;
+          forcedSide = "above";
+        }
+        if (bottomDistance < bestDistance) {
+          bestDistance = bottomDistance;
+          row = candidate;
+          forcedSide = "below";
+        }
+      });
+    }
+    if (!row) return null;
+    const rowRect = row.getBoundingClientRect();
+    const section = row.querySelector("section.cell") || row;
+    const sectionRect = section.getBoundingClientRect();
+    const above = forcedSide ? forcedSide === "above" : Math.abs(ev.clientY - rowRect.top) <= Math.abs(ev.clientY - rowRect.bottom);
+    const rowCellId = row.getAttribute("data-cell-id");
+    const targetCell = newNotebookTargetForCell(rowCellId);
+    return {
+      anchor: {
+        target: "between_cells", cell_id: targetCell ? targetCell.cellId : rowCellId,
+        side: above ? "above" : "below", substring: "", occurrence: 0,
+        picked_direct: true, context_only: true
+      },
+      rect: { left: sectionRect.left, width: sectionRect.width, top: above ? rowRect.top : rowRect.bottom }
+    };
+  }
+
+  function updateGapPickPreview(ev) {
+    if (!gapPickActive || !gapPickPreview) return;
+    const candidate = gapAnchorAtEvent(ev);
+    gapPickPreview.hidden = !candidate;
+    if (!candidate) return;
+    gapPickPreview.style.left = candidate.rect.left + "px";
+    gapPickPreview.style.width = candidate.rect.width + "px";
+    gapPickPreview.style.top = candidate.rect.top + "px";
+  }
+
+  function finishPickedAnchor(anchor, context) {
+    context = context || { intent: "create", pendingSelections: [] };
+    const intent = context.intent || "create";
+    if (context.contextOnly) anchor.context_only = true;
+    if (intent === "reselect") {
+      completeAnchorReselect(anchor);
+      return;
+    }
+    if (intent === "queue") {
+      const startingSeveral = pendingSelections.length === 0;
+      pendingSelections.push(anchor);
+      pending = null;
+      updateSelBarLabels();
+      if (startingSeveral) showMultiAnchorHint();
+      return;
+    }
+    const batch = (context.pendingSelections || []).map(function (item) { return Object.assign({}, item); });
+    batch.push(anchor);
+    const data = Object.assign({}, anchor, { selection_batch: batch, context_only: !!context.contextOnly });
+    if (intent === "attach-pick") {
+      if (placeOnlySelection) placeOnlySelection.checked = true;
+      if (placeOnlyBetweenLines) placeOnlyBetweenLines.checked = false;
+      if (placeOnlyBetweenCells) placeOnlyBetweenCells.checked = false;
+      if (placeOnlyCellRange) placeOnlyCellRange.checked = false;
+      beginAttachPickMode(Object.assign({}, data, { placement: "selection" }));
+      return;
+    }
+    if (intent === "attach" && context.targetId != null) {
+      const note = notes().find(function (item) { return item.note_id === context.targetId; });
+      if (!note) { alert("Note no longer exists."); return; }
+      const norm = normalizeNote(note, note.note_id);
+      norm.anchors = norm.anchors.concat([normalizeAnchorToNewNotebook(buildAnchorFromPlacement(anchor, "selection"))]);
+      replaceNoteInPlace(note, norm);
+      persistAndRefresh();
+      return;
+    }
+    pendingSelections = [];
+    pending = null;
+    clearPendingSelectionHighlights();
+    updateSelBarLabels();
+    openModal("add", data, { attachMode: false, lockMode: false });
+    setPlacementUI("selection", { hide: true });
+    applyPlacementToModal("selection");
+  }
+
+  document.body.addEventListener("pointermove", updateGapPickPreview, true);
+  window.addEventListener("scroll", scheduleLineGapPickTargets, true);
+  window.addEventListener("resize", scheduleLineGapPickTargets);
+  document.body.addEventListener("click", function (ev) {
+    if (!gapPickActive) return;
+    const candidate = gapAnchorAtEvent(ev);
+    if (!candidate) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const context = gapPickContext;
+    const anchor = candidate.anchor;
+    endGapPickMode();
+    finishPickedAnchor(anchor, context);
+  }, true);
 
   function endCellRangePickMode() {
     cellRangePickActive = false;
@@ -5331,12 +7461,14 @@ async function makeHtmlSelfContained(html) {
       row.classList.remove("range-pick-start");
     });
     if (cellRangePickBanner) cellRangePickBanner.hidden = true;
+    if (anchorReselectState) showAnchorReselectPrompt();
   }
 
   function beginCellRangePickMode(context) {
     endCellRangePickMode();
     cellRangePickActive = true;
     cellRangePickContext = context;
+    if (context && context.intent === "reselect") hideAnchorReselectPrompt();
     document.body.classList.add("cell-range-pick-mode");
     if (cellRangePickBanner) {
       cellRangePickBanner.textContent = "Click the first cell in the range · Esc to cancel";
@@ -5358,41 +7490,8 @@ async function makeHtmlSelfContained(html) {
     };
     const context = cellRangePickContext || { intent: "create", pendingSelections: [] };
     endCellRangePickMode();
-    if (context.intent === "queue") {
-      const startingSeveral = pendingSelections.length === 0;
-      pendingSelections.push(anchor);
-      pending = null;
-      refreshPendingSelectionHighlights();
-      updateSelBarLabels();
-      if (startingSeveral) showMultiAnchorHint();
-      return;
-    }
-    const batch = (context.pendingSelections || []).map(function (item) { return Object.assign({}, item); });
-    batch.push(anchor);
-    const data = Object.assign({}, anchor, { selection_batch: batch });
-    if (context.intent === "attach-pick") {
-      beginAttachPickMode(Object.assign({}, data, { placement: "selection" }));
-      return;
-    }
-    if (context.intent === "attach" && context.targetId != null) {
-      const note = notes().find(function (item) { return item.note_id === context.targetId; });
-      if (!note) {
-        alert("Note no longer exists.");
-        return;
-      }
-      const norm = normalizeNote(note, note.note_id);
-      norm.anchors = norm.anchors.concat([anchor]);
-      replaceNoteInPlace(note, norm);
-      persistAndRefresh();
-      return;
-    }
-    pendingSelections = [];
-    pending = null;
-    clearPendingSelectionHighlights();
-    updateSelBarLabels();
-    openModal("add", data, { attachMode: false, lockMode: false });
-    setPlacementUI("selection", { hide: true });
-    applyPlacementToModal("selection");
+    anchor.picked_direct = true;
+    finishPickedAnchor(anchor, context);
   }
 
   document.body.addEventListener("click", function (ev) {
@@ -5414,15 +7513,39 @@ async function makeHtmlSelfContained(html) {
   function confirmPlacementAttach() {
     if (!placementPending) return;
     const intent = placementPending.intent || "attach";
-    const placement = placementOnlyValue();
+    let placement = placementOnlyValue();
+    if (placementPending.context_only) {
+      if (placement === "above" || placement === "below") placement = "between-lines";
+      if (placement === "cell-above" || placement === "cell-below") placement = "between-cells";
+    }
+    if (placement === "between-lines" || placement === "between-cells") {
+      const context = {
+        intent: intent,
+        targetId: placementTargetId,
+        contextOnly: !!placementPending.context_only,
+        pendingSelections: pendingSelections.map(function (item) { return Object.assign({}, item); })
+      };
+      closePlacementModal();
+      beginGapPickMode(placement, context);
+      return;
+    }
     if (placement === "cell-range") {
       const context = {
         intent: intent,
         targetId: placementTargetId,
+        contextOnly: !!placementPending.context_only,
         pendingSelections: pendingSelections.map(function (item) { return Object.assign({}, item); })
       };
       closePlacementModal();
       beginCellRangePickMode(context);
+      return;
+    }
+    if (intent === "reselect") {
+      const replacement = Object.assign({}, placementPending, { placement: placement });
+      closePlacementModal();
+      if (placement === "selection" && replacement.substring) {
+        completeAnchorReselect(replacement);
+      }
       return;
     }
     function takePlacedSelection() {
@@ -5475,7 +7598,7 @@ async function makeHtmlSelfContained(html) {
       return;
     }
     if (placementTargetId == null) return;
-    const built = anchorsFromSelectionBatch(placementPending, placementPending.placement || placement, null);
+    const built = anchorsFromSelectionBatch(placementPending, placementPending.placement || placement);
     if (built.error || !built.anchors.length) {
       alert(built.error || "Select text before attaching.");
       return;
@@ -5494,6 +7617,8 @@ async function makeHtmlSelfContained(html) {
   }
 
   if (placeOnlySelection) placeOnlySelection.addEventListener("change", syncPlacementPreview);
+  if (placeOnlyBetweenLines) placeOnlyBetweenLines.addEventListener("change", syncPlacementPreview);
+  if (placeOnlyBetweenCells) placeOnlyBetweenCells.addEventListener("change", syncPlacementPreview);
   if (placeOnlyAbove) placeOnlyAbove.addEventListener("change", syncPlacementPreview);
   if (placeOnlyBelow) placeOnlyBelow.addEventListener("change", syncPlacementPreview);
   if (placeOnlyCellAbove) placeOnlyCellAbove.addEventListener("change", syncPlacementPreview);
@@ -5534,29 +7659,13 @@ async function makeHtmlSelfContained(html) {
     });
   }
 
-  function moveAnchorToOccurrence(anchor, occurrence) {
-    if (!anchor) return null;
-    const prev = Math.max(0, Number(anchor.occurrence) || 0);
-    anchor.occurrence = occurrence;
-    if (occurrence === prev) return null;
-    if (!anchor.substring || anchor.target === "between_lines" || anchor.target === "between_cells" || anchor.target === "cell_range") return null;
-    const start = findNth(anchorTextForRange(anchor), anchor.substring, occurrence);
-    if (start < 0) return "That occurrence of this text was not found.";
-    anchor.range = [start, start + anchor.substring.length];
-    return null;
-  }
-
-  function anchorsFromSelectionBatch(info, placement, occurrenceOverride) {
+  function anchorsFromSelectionBatch(info, placement) {
     const batch = info && Array.isArray(info.selection_batch) && info.selection_batch.length
       ? info.selection_batch
       : [info];
     const anchors = [];
     for (let i = 0; i < batch.length; i++) {
       const item = Object.assign({}, batch[i] || {});
-      if (i === 0 && occurrenceOverride != null) {
-        const moved = moveAnchorToOccurrence(item, Math.max(0, Number(occurrenceOverride) || 0));
-        if (moved) return { error: moved, anchors: [] };
-      }
       const anchor = buildAnchorFromPlacement(item, item.placement || placement || "selection");
       if (anchor && anchor.error) return { error: anchor.error, anchors: [] };
       anchors.push(normalizeAnchorToNewNotebook(anchor));
@@ -5564,12 +7673,12 @@ async function makeHtmlSelfContained(html) {
     return { anchors: anchors };
   }
 
-  function selectionAnchorFromDataset(occurrenceOverride) {
+  function selectionAnchorFromDataset() {
     const target = backdrop.dataset.target || "cell";
     const a = {
       target: target,
       substring: backdrop.dataset.substring || "",
-      occurrence: Math.max(0, Number(occurrenceOverride) || 0)
+      occurrence: 0
     };
     if (target === "note") a.parent_note_id = parseInt(backdrop.dataset.parent, 10);
     else if (target === "output") {
@@ -5601,30 +7710,15 @@ async function makeHtmlSelfContained(html) {
 
   const anchorsPanel = document.getElementById("note-anchors-panel");
   const anchorsList = document.getElementById("note-anchors-list");
-
-  function syncFocusedAnchorFields(note) {
-    const norm = normalizeNote(note, note.note_id);
-    const anchors = norm.anchors || [];
-    if (!anchors.length) {
-      focusAnchorIndex = 0;
-      fieldPreview.textContent = "";
-      fieldOcc.value = "0";
-      return;
-    }
-    if (focusAnchorIndex < 0 || focusAnchorIndex >= anchors.length) focusAnchorIndex = 0;
-    const a = anchors[focusAnchorIndex];
-    fieldPreview.textContent = a.target === "cell_range"
-      ? "Cells " + (a.start_cell_id || "?") + " → " + (a.end_cell_id || "?")
-      : (a.substring || "");
-    fieldOcc.value = String(a.occurrence || 0);
-    fieldOcc.disabled = a.target === "cell_range" || a.target === "between_lines" || a.target === "between_cells";
-  }
+  const addAnchorButton = document.getElementById("note-add-anchor");
 
   function renderAnchorsEditor(note) {
     if (!anchorsPanel || !anchorsList) return;
     const norm = normalizeNote(note, note.note_id);
     const anchors = norm.anchors || [];
+    if (focusAnchorIndex < 0 || focusAnchorIndex >= anchors.length) focusAnchorIndex = 0;
     anchorsPanel.hidden = false;
+    if (addAnchorButton) addAnchorButton.hidden = false;
     anchorsList.innerHTML = "";
     anchors.forEach(function (a, ai) {
       const li = document.createElement("li");
@@ -5638,29 +7732,68 @@ async function makeHtmlSelfContained(html) {
       meta.appendChild(kind);
       if (a.substring) meta.appendChild(document.createTextNode("“" + truncatePreview(a.substring, 80) + "”"));
       li.appendChild(meta);
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.textContent = anchors.length <= 1 ? "Unattach (delete note)" : "Unattach";
-      btn.addEventListener("click", function (ev) {
+      const actions = document.createElement("div");
+      actions.className = "anchor-actions";
+      const reselectBtn = document.createElement("button");
+      reselectBtn.type = "button";
+      reselectBtn.textContent = "Reselect";
+      reselectBtn.title = "Replace this anchor with a new selection";
+      reselectBtn.addEventListener("click", function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        beginAnchorReselect(note.note_id, ai);
+      });
+      actions.appendChild(reselectBtn);
+      const unattachBtn = document.createElement("button");
+      unattachBtn.type = "button";
+      unattachBtn.textContent = anchors.length <= 1 ? "Unattach (delete note)" : "Unattach";
+      unattachBtn.addEventListener("click", function (ev) {
         ev.preventDefault();
         ev.stopPropagation();
         unattachAnchor(note.note_id, ai);
       });
-      li.appendChild(btn);
+      actions.appendChild(unattachBtn);
+      li.appendChild(actions);
       li.addEventListener("click", function (ev) {
-        if (ev.target === btn) return;
+        if (ev.target.closest && ev.target.closest("button")) return;
         focusAnchorIndex = ai;
-        syncFocusedAnchorFields(note);
         renderAnchorsEditor(note);
       });
       anchorsList.appendChild(li);
     });
-    syncFocusedAnchorFields(note);
+  }
+
+  function renderPendingAnchors(info, placement) {
+    if (!anchorsPanel || !anchorsList) return;
+    const built = anchorsFromSelectionBatch(info, placement);
+    anchorsPanel.hidden = false;
+    if (addAnchorButton) addAnchorButton.hidden = true;
+    anchorsList.innerHTML = "";
+    if (built.error) return;
+    built.anchors.forEach(function (a, ai) {
+      const li = document.createElement("li");
+      const meta = document.createElement("div");
+      meta.className = "anchor-meta";
+      const kind = document.createElement("span");
+      kind.className = "anchor-kind";
+      kind.textContent = "#" + (ai + 1) + " · " + anchorKindLabel(a) + " · occ " + (a.occurrence || 0);
+      meta.appendChild(kind);
+      if (a.substring) meta.appendChild(document.createTextNode("“" + truncatePreview(a.substring, 80) + "”"));
+      li.appendChild(meta);
+      anchorsList.appendChild(li);
+    });
   }
 
   function hideAnchorsEditor() {
     if (anchorsPanel) anchorsPanel.hidden = true;
     if (anchorsList) anchorsList.innerHTML = "";
+    if (addAnchorButton) addAnchorButton.hidden = false;
+  }
+
+  if (addAnchorButton) {
+    addAnchorButton.addEventListener("click", function () {
+      if (editId != null) beginAnchorAdd(editId);
+    });
   }
 
   function openModal(mode, data, opts) {
@@ -5692,33 +7825,11 @@ async function makeHtmlSelfContained(html) {
     }
     if (fieldHeader) fieldHeader.value = data.header || "";
     fieldComment.value = data.comment || "";
-    fieldOcc.disabled = false;
     backdrop.dataset.mode = mode;
     if (isEdit) {
       modalBaseData = null;
       const norm = normalizeNote(data, data.note_id);
       const a = (norm.anchors && norm.anchors[focusAnchorIndex]) || primaryAnchor(norm);
-      if (a.target === "between_lines") {
-        const sideLbl = a.side === "above" ? "above" : (a.side === "below" ? "below" : "gap");
-        fieldPreview.textContent =
-          (sideLbl === "above" ? "Above this line" : sideLbl === "below" ? "Below this line" : "Between lines (" + sideLbl + ")") + ", after L" + (a.after_line != null ? a.after_line : 0);
-        fieldOcc.value = "0";
-        fieldOcc.disabled = true;
-      } else if (a.target === "between_cells") {
-        fieldPreview.textContent = a.side === "above"
-          ? "Between cells, in the gap above this cell"
-          : "Between cells, in the gap below this cell";
-        fieldOcc.value = "0";
-        fieldOcc.disabled = true;
-      } else if (a.target === "cell_range") {
-        fieldPreview.textContent = "Cells " + (a.start_cell_id || "?") + " → " + (a.end_cell_id || "?");
-        fieldOcc.value = "0";
-        fieldOcc.disabled = true;
-      } else {
-        fieldPreview.textContent = a.substring || "";
-        fieldOcc.value = String(a.occurrence || 0);
-        fieldOcc.disabled = false;
-      }
       backdrop.dataset.cellId = String(a.cell_id != null ? a.cell_id : "");
       backdrop.dataset.substring = a.substring || "";
       backdrop.dataset.target = a.target || "cell";
@@ -5739,7 +7850,6 @@ async function makeHtmlSelfContained(html) {
       } else {
         setPlacementUI("selection");
       }
-      hideAnchorsEditor();
       applyPlacementToModal(selectedPlacement());
       if (attachMode && attachTargetId != null) {
         const existing = notes().find(function (x) { return x.note_id === attachTargetId; });
@@ -5757,10 +7867,11 @@ async function makeHtmlSelfContained(html) {
     document.getElementById("modal-title").textContent =
       isEdit ? "Edit note"
         : (attachMode ? "Attach to existing note"
-          : (selectedPlacement() !== "selection" || data.target === "between_lines" ? "Add between-lines note"
+          : (data.context_only ? "Create a note"
+            : (selectedPlacement() !== "selection" || data.target === "between_lines" ? "Add between-lines note"
             : (data.target === "note" ? "Add nested note"
               : (data.target === "output" ? "Add output note"
-                : (data.target === "cell_range" ? "Add cell-range note" : "Make a note")))));
+                : (data.target === "cell_range" ? "Add cell-range note" : "Make a note"))))));
     const delBtn = document.getElementById("modal-delete");
     if (delBtn) delBtn.style.display = isEdit ? "" : "none";
     backdrop.classList.add("open");
@@ -5827,6 +7938,11 @@ async function makeHtmlSelfContained(html) {
 
   document.addEventListener("keydown", function (ev) {
     const key = ev.key;
+    if (key === "Escape" && gapPickActive) {
+      ev.preventDefault();
+      endGapPickMode();
+      return;
+    }
     if (key === "Escape" && cellRangePickActive) {
       ev.preventDefault();
       endCellRangePickMode();
@@ -5856,6 +7972,11 @@ async function makeHtmlSelfContained(html) {
         ev.preventDefault();
         confirmPlacementAttach();
       }
+      return;
+    }
+    if (key === "Escape" && anchorReselectState) {
+      ev.preventDefault();
+      cancelAnchorReselect();
       return;
     }
     if (!modalIsOpen()) {
@@ -5906,21 +8027,7 @@ async function makeHtmlSelfContained(html) {
     applyClientHighlights();
   }
 
-  function parseOccurrenceInput() {
-    const raw = String(fieldOcc.value == null ? "" : fieldOcc.value).trim();
-    if (!/^\d+$/.test(raw)) return null;
-    const v = parseInt(raw, 10);
-    if (!(v >= 0)) return null;
-    return v;
-  }
-
   document.getElementById("modal-save").addEventListener("click", function () {
-    const occurrence = parseOccurrenceInput();
-    if (occurrence == null) {
-      alert("Occurrence must be an integer ≥ 0");
-      fieldOcc.focus();
-      return;
-    }
     if (editId != null) {
       const color = fieldColor.value || DEFAULT_NOTE_COLOR;
       const opacity = fieldOpacity ? noteOpacity({ opacity: fieldOpacity.value }) : 1;
@@ -5934,22 +8041,10 @@ async function makeHtmlSelfContained(html) {
         norm.opacity = opacity;
         norm.header = header;
         norm.comment = comment;
-        // Occurrence is the match index of the substring. The highlight follows
-        // range when one is stored, so a new occurrence has to move that range.
-        const ai = (focusAnchorIndex >= 0 && norm.anchors && focusAnchorIndex < norm.anchors.length)
-          ? focusAnchorIndex : 0;
-        if (norm.anchors && norm.anchors[ai]) {
-          const moved = moveAnchorToOccurrence(norm.anchors[ai], occurrence);
-          if (moved) {
-            alert(moved);
-            fieldOcc.focus();
-            return;
-          }
-        }
         replaceNoteInPlace(n, norm);
       }
     } else {
-      const builtAnchors = anchorsFromSelectionBatch(modalBaseData, selectedPlacement(), occurrence);
+      const builtAnchors = anchorsFromSelectionBatch(modalBaseData, selectedPlacement());
       if (builtAnchors.error || !builtAnchors.anchors.length) {
         alert(builtAnchors.error || "Select text before making a note.");
         return;
@@ -5998,6 +8093,11 @@ async function makeHtmlSelfContained(html) {
   });
   document.querySelectorAll(".js-download-html, #btn-download-html").forEach(function (btn) {
     btn.addEventListener("click", downloadAsHtml);
+    btn.addEventListener("contextmenu", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      openHtmlExportSettings();
+    });
   });
   if (notesLocked) {
     const loadBtn = document.getElementById("btn-load-notes");
@@ -6062,26 +8162,31 @@ async function makeHtmlSelfContained(html) {
     deleteNoteById(id);
   });
 
-  function openEditFromTarget(ev) {
+  function editTargetFromEvent(ev) {
     const mark = ev.target.closest("mark.note-hl");
     if (mark) {
       const id = parseInt(mark.getAttribute("data-note"), 10);
       const ai = parseInt(mark.getAttribute("data-anchor") || "0", 10) || 0;
       const n = notes().find(function (x) { return x.note_id === id; });
-      if (n) openModal("edit", n, { focusAnchor: ai });
-      return true;
+      return n ? { note: n, focusAnchor: ai } : null;
     }
     const card = ev.target.closest(".note-card");
     if (card) {
       const inBody = ev.target.closest(".annotatable-note");
       const sel = window.getSelection();
-      if (inBody && sel && !sel.isCollapsed) return false;
+      if (inBody && sel && !sel.isCollapsed) return null;
       const id = parseInt(card.getAttribute("data-note"), 10);
       const n = notes().find(function (x) { return x.note_id === id; });
-      if (n) openModal("edit", n, { focusAnchor: 0 });
-      return true;
+      return n ? { note: n, focusAnchor: 0 } : null;
     }
-    return false;
+    return null;
+  }
+
+  function openEditFromTarget(ev) {
+    const target = editTargetFromEvent(ev);
+    if (!target) return false;
+    openModal("edit", target.note, { focusAnchor: target.focusAnchor });
+    return true;
   }
 
   // Attach-pick mode: left-click a note card to choose the target
@@ -6097,7 +8202,7 @@ async function makeHtmlSelfContained(html) {
   }, true);
 
   document.body.addEventListener("click", function (ev) {
-    if (attachPickActive || cellRangePickActive) return;
+    if (attachPickActive || cellRangePickActive || gapPickActive) return;
     const card = ev.target.closest && ev.target.closest(".note-card[data-note]");
     if (card) {
       selectNote(card.getAttribute("data-note"));
@@ -6113,19 +8218,87 @@ async function makeHtmlSelfContained(html) {
     }
   });
 
-  // Edit via right-click on highlight or note card (suppress browser menu)
-  document.body.addEventListener("contextmenu", function (ev) {
-    if (notesLocked) return;
-    if (attachPickActive) {
+  function selectionIncludesContextPoint(selection, ev) {
+    if (!selection || selection.isCollapsed || !selection.rangeCount) return false;
+    const point = caretRangeAtPoint(ev.clientX, ev.clientY);
+    if (point) {
+      try {
+        if (selection.getRangeAt(0).isPointInRange(point.startContainer, point.startOffset)) return true;
+      } catch (error) {}
+    }
+    // Firefox can fail to resolve a caret position over nested diff marks.
+    // The event target is still a reliable fallback for a partial selection.
+    try {
+      return !!(ev.target && selection.containsNode(ev.target, true));
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function showContextAnchorMenu(ev, contextInfo, editTarget) {
+    pending = contextInfo || { context_only: true };
+    hideMultiAnchorHint();
+    updateSelBarLabels();
+    if (!selBar) return;
+    const noteActions = document.getElementById("sel-bar-actions");
+    if (noteActions) noteActions.hidden = !!(notesLocked || editTarget || !contextInfo);
+    setFileContextEditTarget(editTarget);
+    selBar.classList.add("context-anchor-menu", "file-context-menu", "open");
+    positionSelBar(ev, 620);
+  }
+
+  // Selected text gets note actions, an existing note opens its editor
+  // directly, and unannotated notebook space gets the file-action menu.
+  function handleNotebookContextMenu(ev) {
+    if (ev.target && ev.target.closest && ev.target.closest(".js-download-html, #btn-download-html")) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      openHtmlExportSettings();
+      return;
+    }
+    if (attachPickActive || cellRangePickActive || gapPickActive) {
       ev.preventDefault();
       ev.stopPropagation();
       return;
     }
-    if (openEditFromTarget(ev)) {
-      ev.preventDefault();
-      ev.stopPropagation();
+    if (modalIsOpen() || placementModalIsOpen()) return;
+    const contextInfo = contextAnchorInfoFromEvent(ev);
+    const insideNotebook = ev.target && ev.target.closest && ev.target.closest(".page");
+    if (!contextInfo && !insideNotebook) return;
+    // Once the click is inside notebook content, one of the note menus owns it.
+    // Cancel the browser menu before inspecting the selection so stale or
+    // unmappable selections cannot make right-click intermittently fall through.
+    ev.preventDefault();
+    ev.stopPropagation();
+    const selection = window.getSelection && window.getSelection();
+    if (anchorReselectState) {
+      let reselectInfo = contextInfo;
+      if (selectionIncludesContextPoint(selection, ev)) {
+        reselectInfo = getSelectionInfo() || contextInfo;
+      }
+      if (reselectInfo) {
+        openPlacementModal(Object.assign({}, reselectInfo, {
+          context_only: true,
+          intent: "reselect"
+        }), null);
+      }
+      return;
     }
-  });
+    if (selectionIncludesContextPoint(selection, ev)) {
+      if (!notesLocked) showSelBar(ev);
+      else if (selBar) selBar.classList.remove("open");
+      return;
+    }
+    const editTarget = notesLocked ? null : editTargetFromEvent(ev);
+    if (editTarget) {
+      if (selBar) selBar.classList.remove("open");
+      openModal("edit", editTarget.note, { focusAnchor: editTarget.focusAnchor });
+      return;
+    }
+    showContextAnchorMenu(ev, contextInfo, null);
+  }
+
+  document.body.addEventListener("contextmenu", handleNotebookContextMenu, true);
 
   const memoryStore = Object.create(null);
   function storageGet(key) {
@@ -6364,35 +8537,93 @@ async function makeHtmlSelfContained(html) {
     return { top: top, bottom: bottom, height: bottom - top };
   }
 
+  function diffElementsAreAdjacent(a, b) {
+    if (!a || !b) return false;
+    try {
+      const range = document.createRange();
+      range.setStartAfter(a);
+      range.setEndBefore(b);
+      return !/\S/.test(range.cloneContents().textContent || "");
+    } catch (_error) {
+      return a.nextElementSibling === b;
+    }
+  }
+
+  function diffElementDocumentOrder(a, b) {
+    if (a === b) return 0;
+    const pos = a.compareDocumentPosition(b);
+    if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+    if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+    return 0;
+  }
+
+  function markdownDiffBlockKind(el) {
+    if (el.classList.contains("markdown-diff-old") ||
+        el.classList.contains("markdown-diff-list-item-old")) return "old";
+    if (el.classList.contains("markdown-diff-new") ||
+        el.classList.contains("markdown-diff-list-item-new")) return "new";
+    return "";
+  }
+
+  function sourceDiffPosition(el) {
+    if (!el || !el.matches("mark.diff-inline")) return null;
+    const match = /^__diff_(?:del|add)_line_(\d+)_/.exec(el.getAttribute("data-note") || "");
+    const view = match && el.closest(".diff-source-view");
+    return view ? { view: view, line: Number(match[1]) } : null;
+  }
+
   function diffRegionsInCell(cell) {
     const stripes = [];
-    const marks = [];
+    const blocks = [];
+    const inline = [];
     cell.querySelectorAll(".diff-stripe-run.add, .diff-stripe-run.del").forEach(function (el) {
       if (elementViewportRect(el)) stripes.push(el);
     });
-    cell.querySelectorAll("mark.diff-inline").forEach(function (el) {
-      if (elementViewportRect(el)) marks.push(el);
+    cell.querySelectorAll(
+      ".markdown-diff-side, .markdown-diff-list-item-old, .markdown-diff-list-item-new"
+    ).forEach(function (el) {
+      if (elementViewportRect(el)) blocks.push(el);
     });
-    marks.sort(function (a, b) {
-      const ra = elementViewportRect(a);
-      const rb = elementViewportRect(b);
-      if (Math.abs(ra.top - rb.top) > 1) return ra.top - rb.top;
-      const pos = a.compareDocumentPosition(b);
-      if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
-      if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
-      return 0;
-    });
-    const markGroups = [];
-    marks.forEach(function (el) {
-      const rect = elementViewportRect(el);
-      const prev = markGroups[markGroups.length - 1];
-      if (prev && rect.top <= prev.bottom + 4) {
-        prev.elements.push(el);
-        if (rect.top < prev.top) prev.top = rect.top;
-        if (rect.bottom > prev.bottom) prev.bottom = rect.bottom;
+    blocks.sort(diffElementDocumentOrder);
+    const blockGroups = [];
+    blocks.forEach(function (el) {
+      const previous = blockGroups[blockGroups.length - 1];
+      const previousEl = previous && previous.elements[previous.elements.length - 1];
+      if (previousEl && markdownDiffBlockKind(previousEl) === "old" &&
+          markdownDiffBlockKind(el) === "new" && diffElementsAreAdjacent(previousEl, el)) {
+        previous.elements.push(el);
         return;
       }
-      markGroups.push({ elements: [el], top: rect.top, bottom: rect.bottom });
+      blockGroups.push({ elements: [el] });
+    });
+
+    cell.querySelectorAll("mark.diff-inline, .tex-math-diff").forEach(function (el) {
+      if (!elementViewportRect(el)) return;
+      if (el.matches("mark.diff-inline") && el.closest(".tex-math-diff")) return;
+      if (blocks.some(function (block) { return block.contains(el); })) return;
+      inline.push(el);
+    });
+    inline.sort(diffElementDocumentOrder);
+    const inlineGroups = [];
+    inline.forEach(function (el) {
+      const previous = inlineGroups[inlineGroups.length - 1];
+      const previousEl = previous && previous.elements[previous.elements.length - 1];
+      const sourcePosition = sourceDiffPosition(el);
+      const previousPosition = previous && previous.sourcePosition;
+      if (previousPosition && sourcePosition && previousPosition.view === sourcePosition.view &&
+          sourcePosition.line >= previousPosition.line &&
+          sourcePosition.line <= previousPosition.line + 1) {
+        previous.elements.push(el);
+        previous.sourcePosition = sourcePosition;
+        return;
+      }
+      // A deletion immediately followed by its addition is one replacement.
+      // Common text, even on the same visual line, starts another diff hunk.
+      if (!previousPosition && !sourcePosition && previousEl && diffElementsAreAdjacent(previousEl, el)) {
+        previous.elements.push(el);
+        return;
+      }
+      inlineGroups.push({ elements: [el], sourcePosition: sourcePosition });
     });
     const stripeRects = stripes.map(function (el) {
       return { el: el, rect: elementViewportRect(el) };
@@ -6400,14 +8631,20 @@ async function makeHtmlSelfContained(html) {
     const regions = stripeRects.map(function (item) {
       return { elements: [item.el], top: item.rect.top };
     });
-    markGroups.forEach(function (group) {
+    blockGroups.concat(inlineGroups).forEach(function (group) {
+      const rects = group.elements.map(elementViewportRect).filter(Boolean);
+      if (!rects.length) return;
+      const top = Math.min.apply(null, rects.map(function (rect) { return rect.top; }));
+      const bottom = Math.max.apply(null, rects.map(function (rect) { return rect.bottom; }));
       const insideStripe = stripeRects.some(function (item) {
-        return group.top < item.rect.bottom && item.rect.top < group.bottom;
+        return top < item.rect.bottom && item.rect.top < bottom;
       });
       if (insideStripe) return;
-      regions.push({ elements: group.elements, top: group.top });
+      regions.push({ elements: group.elements, top: top });
     });
-    regions.sort(function (a, b) { return a.top - b.top; });
+    regions.sort(function (a, b) {
+      return a.top - b.top || diffElementDocumentOrder(a.elements[0], b.elements[0]);
+    });
     return regions;
   }
 
@@ -6815,6 +9052,8 @@ async function makeHtmlSelfContained(html) {
   state.downloadNotesJson = downloadNotesJson;
   state.downloadIpynb = downloadIpynb;
   state.downloadAsHtml = downloadAsHtml;
+  state.openHtmlExportSettings = openHtmlExportSettings;
+  state.getHtmlExportSettings = readHtmlExportSettings;
   state.applyClientHighlights = applyClientHighlights;
   state.applyDiffFilterPatterns = applyDiffFilterPatterns;
   state.updateNoteNav = updateNoteNav;

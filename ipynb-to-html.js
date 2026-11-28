@@ -13,6 +13,7 @@
  *   node ipynb-to-html.js notebook.ipynb --notes notes.json
  *   node ipynb-to-html.js notebook.ipynb --readonly-notes
  *   node ipynb-to-html.js notebook.ipynb --no-hide-tall-outputs
+ *   node ipynb-to-html.js notebook.ipynb --no-compact-html
  *
  * Notes are not read from or written into the notebook. Pass --notes to
  * include a notes JSON file. --readonly-notes shows those notes but blocks
@@ -21,16 +22,21 @@
  * A settings file requires `notebook` and may contain `diff` and `notes` paths.
  * Relative paths in it are resolved from the settings file's directory. `diff`
  * is the older/base notebook; `notebook` is the newer notebook shown/exported.
+ * `defaultDownloadSettings` is either `"same"` (the default) or a partial,
+ * recursively nested object of HTML export settings.
  *
  * Module API (CommonJS / browser global IpynbToHtml):
  *   convertNotebookToHtml(notebookObj, {
- *     title, sourceName, notes, allowNotes, hideTallOutputs, notesHorizontalGap,
+ *     title, sourceName, notes, allowNotes, allowNoteAnchors,
+ *     hideTallOutputs, notesHorizontalGap,
  *     noteConnectorThickness,
  *     noteFocusHighlighting,
- *     exportNotebook, exportSourceName, noteStorageKey, diffInitialMode,
+ *     baseNotebook, baseSourceName, exportNotebook, exportSourceName,
+ *     noteStorageKey, diffInitialMode,
  *     diffExportMode,
+ *     defaultDownloadSettings,
  *     initialCellNumber, deferHeavyOutputs, heavyOutputThreshold,
- *     omitExportNotebook, deferredOutputs
+ *     omitExportNotebook, deferredOutputs, compactHtml
  *   })
  *   convertNotebookToHtml({ notebook: notebookObj, diff?, notes?, ...options })
  *   parseNotesList(data, label)
@@ -58,6 +64,7 @@
   var MarkedBundle = loadSibling("marked-bundle.js", "MarkedBundle");
   var JupyterRemoveMath = loadSibling("jupyter-remove-math.js", "JupyterRemoveMath");
   var JsDiff = loadSibling("jsdiff.min.js", "Diff");
+  var LatexDiff = loadSibling("latex-diff.js", "LatexDiff");
   var CSS = pageStyles.css;
   var CONTINUOUS_CELL_FLOW_CSS = pageStyles.flow;
   var DIFF_EXTRA_CSS = pageStyles.diff;
@@ -74,6 +81,50 @@
     var parsed = Number(value);
     if (!Number.isFinite(parsed)) return 0.140625;
     return Math.max(0.0625, Math.min(0.5, Math.round(parsed * 64) / 64));
+  }
+
+  var DOWNLOAD_SETTING_KEYS = {
+    compactHtml: true,
+    hideTallOutputs: true,
+    includeNotes: true,
+    allowNotes: true,
+    allowNoteAnchors: true,
+    noteFocusHighlighting: true,
+    autoColorNotes: true,
+    showNoteCopyButtons: true,
+    notesHorizontalGap: true,
+    noteConnectorThickness: true,
+    defaultDownloadSettings: true,
+  };
+
+  function normalizeDefaultDownloadSettingsOption(value, path, seen) {
+    if (value == null || value === "same") return "same";
+    path = path || "defaultDownloadSettings";
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw new Error(path + ' must be "same" or an object');
+    }
+    seen = seen || [];
+    if (seen.indexOf(value) >= 0) throw new Error(path + " must not contain a cycle");
+    var nextSeen = seen.concat([value]);
+    var result = {};
+    Object.keys(value).forEach(function (key) {
+      if (!DOWNLOAD_SETTING_KEYS[key]) {
+        throw new Error(path + "." + key + " is not a download setting");
+      }
+      // Older settings files may contain options that are now unconditional.
+      // Accept them for compatibility, but do not carry them forward.
+      if (key === "includeNotes" || key === "compactHtml") return;
+      if (key === "defaultDownloadSettings") {
+        result[key] = normalizeDefaultDownloadSettingsOption(
+          value[key],
+          path + ".defaultDownloadSettings",
+          nextSeen
+        );
+      } else {
+        result[key] = value[key];
+      }
+    });
+    return result;
   }
 
   // Also inlined at the top of notebook-viewer.js for downloaded pages.
@@ -153,6 +204,213 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#x27;");
+  }
+
+  var COMPACT_ASSET_KEY = "__ipynb_to_html_asset__";
+  var COMPACT_STRING_MIN = 128;
+
+  function normalizeCompactNotebook(nb) {
+    if (!nb || !Array.isArray(nb.cells)) return;
+    nb.cells.forEach(function (cell) {
+      if (Array.isArray(cell.source) && cell.source.every(function (part) { return typeof part === "string"; })) {
+        cell.source = cell.source.join("");
+      }
+      (cell.outputs || []).forEach(function (output) {
+        if (!output || typeof output !== "object") return;
+        if (Array.isArray(output.text) && output.text.every(function (part) { return typeof part === "string"; })) {
+          output.text = output.text.join("");
+        }
+        Object.keys(output.data || {}).forEach(function (mime) {
+          var value = output.data[mime];
+          if (Array.isArray(value) && value.every(function (part) { return typeof part === "string"; }) &&
+              /^(?:text\/|image\/)/i.test(mime)) {
+            value = value.join("");
+            output.data[mime] = value;
+          }
+          if (/^image\/(?:png|jpe?g)$/i.test(mime) && typeof value === "string") {
+            output.data[mime] = value.replace(/\s+/g, "");
+          }
+        });
+      });
+    });
+  }
+
+  function buildCompactPayload(bootstrap, bodyHtml) {
+    var state = JSON.parse(JSON.stringify(bootstrap));
+    normalizeCompactNotebook(state.notebook);
+    normalizeCompactNotebook(state.exportNotebook);
+    var assets = [];
+    var assetIndexes = new Map();
+
+    function pack(value) {
+      if (typeof value === "string" && value.length >= COMPACT_STRING_MIN) {
+        var index = assetIndexes.get(value);
+        if (index == null) {
+          index = assets.length;
+          assetIndexes.set(value, index);
+          assets.push(value);
+        }
+        var ref = {};
+        ref[COMPACT_ASSET_KEY] = index;
+        return ref;
+      }
+      if (Array.isArray(value)) return value.map(pack);
+      if (value && typeof value === "object") {
+        var copy = {};
+        Object.keys(value).forEach(function (key) { copy[key] = pack(value[key]); });
+        return copy;
+      }
+      return value;
+    }
+
+    var packedState = pack(state);
+    var packedHtml = String(bodyHtml || "");
+    assets.map(function (value, index) { return { value: value, index: index }; })
+      .sort(function (a, b) { return b.value.length - a.value.length; })
+      .forEach(function (entry) {
+        var value = entry.value;
+        var token = "\uE000" + entry.index;
+        var escaped = escapeHtml(value);
+        if (escaped !== value && escaped.length > token.length + 2 && packedHtml.indexOf(escaped) >= 0) {
+          packedHtml = packedHtml.split(escaped).join(token + "H\uE001");
+        }
+        var encoded;
+        try { encoded = encodeURIComponent(value); }
+        catch (error) { encoded = value; }
+        if (encoded !== value && encoded.length > token.length + 2 && packedHtml.indexOf(encoded) >= 0) {
+          packedHtml = packedHtml.split(encoded).join(token + "U\uE001");
+        }
+        if (value.length > token.length + 2 &&
+            /^[A-Za-z0-9+/=\r\n\t .,:;_(){}\[\]-]+$/.test(value) &&
+            packedHtml.indexOf(value) >= 0) {
+          packedHtml = packedHtml.split(value).join(token + "R\uE001");
+        }
+      });
+    return { version: 1, state: packedState, html: packedHtml, assets: assets };
+  }
+
+  function compactRuntime(payload) {
+    var ASSET_KEY = "__ipynb_to_html_asset__";
+    var MIN_STRING = 128;
+
+    function escapeHtmlRuntime(text) {
+      return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;").replace(/\"/g, "&quot;").replace(/'/g, "&#x27;");
+    }
+
+    function normalizeNotebook(nb) {
+      if (!nb || !Array.isArray(nb.cells)) return;
+      nb.cells.forEach(function (cell) {
+        if (Array.isArray(cell.source) && cell.source.every(function (part) { return typeof part === "string"; })) {
+          cell.source = cell.source.join("");
+        }
+        (cell.outputs || []).forEach(function (output) {
+          if (!output || typeof output !== "object") return;
+          if (Array.isArray(output.text) && output.text.every(function (part) { return typeof part === "string"; })) {
+            output.text = output.text.join("");
+          }
+          Object.keys(output.data || {}).forEach(function (mime) {
+            var value = output.data[mime];
+            if (Array.isArray(value) && value.every(function (part) { return typeof part === "string"; }) &&
+                /^(?:text\/|image\/)/i.test(mime)) value = output.data[mime] = value.join("");
+            if (/^image\/(?:png|jpe?g)$/i.test(mime) && typeof value === "string") {
+              output.data[mime] = value.replace(/\s+/g, "");
+            }
+          });
+        });
+      });
+    }
+
+    function unpackValue(value, assets) {
+      if (Array.isArray(value)) return value.map(function (item) { return unpackValue(item, assets); });
+      if (value && typeof value === "object") {
+        var keys = Object.keys(value);
+        if (keys.length === 1 && keys[0] === ASSET_KEY) return assets[value[ASSET_KEY]] || "";
+        var copy = {};
+        keys.forEach(function (key) { copy[key] = unpackValue(value[key], assets); });
+        return copy;
+      }
+      return value;
+    }
+
+    function expandHtml(value, assets) {
+      return String(value || "").replace(/\uE000(\d+)([HRU])\uE001/g, function (_, rawIndex, mode) {
+        var asset = assets[Number(rawIndex)] || "";
+        if (mode === "H") return escapeHtmlRuntime(asset);
+        if (mode === "U") return encodeURIComponent(asset);
+        return asset;
+      });
+    }
+
+    function packPayload(bootstrap, bodyHtml) {
+      var state = JSON.parse(JSON.stringify(bootstrap));
+      normalizeNotebook(state.notebook);
+      normalizeNotebook(state.exportNotebook);
+      var assets = [];
+      var indexes = new Map();
+      function pack(value) {
+        if (typeof value === "string" && value.length >= MIN_STRING) {
+          var index = indexes.get(value);
+          if (index == null) { index = assets.length; indexes.set(value, index); assets.push(value); }
+          var ref = {}; ref[ASSET_KEY] = index; return ref;
+        }
+        if (Array.isArray(value)) return value.map(pack);
+        if (value && typeof value === "object") {
+          var copy = {}; Object.keys(value).forEach(function (key) { copy[key] = pack(value[key]); }); return copy;
+        }
+        return value;
+      }
+      var html = String(bodyHtml || "");
+      var packedState = pack(state);
+      assets.map(function (value, index) { return { value: value, index: index }; })
+        .sort(function (a, b) { return b.value.length - a.value.length; })
+        .forEach(function (entry) {
+          var value = entry.value;
+          var token = "\uE000" + entry.index;
+          var escaped = escapeHtmlRuntime(value);
+          if (escaped !== value && escaped.length > token.length + 2 && html.indexOf(escaped) >= 0)
+            html = html.split(escaped).join(token + "H\uE001");
+          var encoded;
+          try { encoded = encodeURIComponent(value); }
+          catch (error) { encoded = value; }
+          if (encoded !== value && encoded.length > token.length + 2 && html.indexOf(encoded) >= 0)
+            html = html.split(encoded).join(token + "U\uE001");
+          if (value.length > token.length + 2 && /^[A-Za-z0-9+/=\r\n\t .,:;_(){}\[\]-]+$/.test(value) && html.indexOf(value) >= 0)
+            html = html.split(value).join(token + "R\uE001");
+        });
+      return { version: 1, state: packedState, html: html, assets: assets };
+    }
+
+    function scriptFor(nextPayload) {
+      var json = JSON.stringify(nextPayload).replace(/<\//g, "<\\/");
+      return "window.__IPYNB_TO_HTML_COMPACT_PAYLOAD__ = " + json + ";\n(" +
+        compactRuntime.toString() + ")(window.__IPYNB_TO_HTML_COMPACT_PAYLOAD__);";
+    }
+
+    function snapshot(bootstrap) {
+      var root = document.documentElement.cloneNode(true);
+      var stack = root.querySelector("#cells-stack");
+      var script = root.querySelector("#ipynb-to-html-bootstrap");
+      if (!stack || !script) throw new Error("Could not find compact notebook payload in page");
+      var nextPayload = packPayload(bootstrap, stack.innerHTML);
+      stack.innerHTML = "";
+      script.textContent = scriptFor(nextPayload);
+      return "<!DOCTYPE html>\n" + root.outerHTML;
+    }
+
+    var assets = payload && payload.assets || [];
+    var state = unpackValue(payload && payload.state || {}, assets);
+    state.compactHtml = true;
+    window.__IPYNB_TO_HTML__ = state;
+    var stack = document.getElementById("cells-stack");
+    if (stack) stack.innerHTML = expandHtml(payload && payload.html, assets);
+    window.__IPYNB_TO_HTML_COMPACT_API__ = { snapshot: snapshot, pack: packPayload };
+  }
+
+  function compactBootstrapScript(bootstrap, bodyHtml) {
+    var payloadJson = JSON.stringify(buildCompactPayload(bootstrap, bodyHtml)).replace(/<\//g, "<\\/");
+    return "window.__IPYNB_TO_HTML_COMPACT_PAYLOAD__ = " + payloadJson + ";\n(" +
+      compactRuntime.toString() + ")(window.__IPYNB_TO_HTML_COMPACT_PAYLOAD__);";
   }
 
   function unescapeHtml(text) {
@@ -283,23 +541,43 @@
   }
 
 
-  function generateCellId() {
-    var s = "";
-    var hex = "0123456789abcdef";
-    for (var i = 0; i < 8; i++) s += hex.charAt((Math.random() * 16) | 0);
-    return s;
+  function cellIdHash(value) {
+    var h = 0x811c9dc5;
+    value = String(value == null ? "" : value);
+    for (var i = 0; i < value.length; i++) {
+      h ^= value.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    return ("00000000" + (h >>> 0).toString(16)).slice(-8);
+  }
+
+  function generateCellId(cell, index, salt) {
+    cell = cell || {};
+    var source = Array.isArray(cell.source)
+      ? cell.source.join("")
+      : String(cell.source == null ? "" : cell.source);
+    return cellIdHash(
+      String(cell.cell_type || "") + "\0" + source + "\0" +
+      String(index == null ? 0 : index) + "\0" + String(salt || 0)
+    );
   }
 
   function ensureNotebookCellIds(nb) {
     var cells = (nb && nb.cells) || [];
     var seen = Object.create(null);
+    var reserved = Object.create(null);
+    for (var r = 0; r < cells.length; r++) {
+      var existing = cells[r] && typeof cells[r].id === "string" ? cells[r].id.trim() : "";
+      if (existing) reserved[existing] = true;
+    }
     for (var i = 0; i < cells.length; i++) {
       var cell = cells[i];
       var id = cell && typeof cell.id === "string" ? cell.id.trim() : "";
       if (!id || seen[id]) {
+        var salt = 0;
         do {
-          id = generateCellId();
-        } while (seen[id]);
+          id = generateCellId(cell, i, salt++);
+        } while (seen[id] || reserved[id]);
         cell.id = id;
       }
       seen[id] = true;
@@ -1001,19 +1279,197 @@
     return intervals;
   }
 
-  function nestOrder(notes) {
-    return notes.slice().sort(function (a, b) {
+  function isDiffDecoration(note) {
+    return String(note && note.note_id != null ? note.note_id : "").indexOf("__diff_") === 0;
+  }
+
+  function decorationMarkClass(note) {
+    var id = String(note && note.note_id != null ? note.note_id : "");
+    if (id.indexOf("__diff_del_") === 0) return "diff-inline diff-inline-del";
+    if (id.indexOf("__diff_add_") === 0) return "diff-inline diff-inline-add";
+    return "note-hl";
+  }
+
+  function decorationKey(note) {
+    return note.note_id + ":" + (note.anchor_index != null ? note.anchor_index : 0);
+  }
+
+  function isPartialNoteDiffCrossing(a, b) {
+    if (isDiffDecoration(a) === isDiffDecoration(b)) return false;
+    var note = isDiffDecoration(a) ? b : a;
+    var diff = isDiffDecoration(a) ? a : b;
+    if (note.start >= diff.end || diff.start >= note.end) return false;
+    var noteContains = note.start <= diff.start && note.end >= diff.end;
+    var diffContains = diff.start <= note.start && diff.end >= note.end;
+    return !noteContains && !diffContains;
+  }
+
+  function containmentContainerKeys(notes) {
+    var containers = {};
+    var userNotes = notes.filter(function (note) { return !isDiffDecoration(note); });
+    var diffs = notes.filter(isDiffDecoration);
+    function setContainer(container, contained, level) {
+      var key = decorationKey(container);
+      var containedKey = decorationKey(contained);
+      var info = containers[key] || { level: 0, padLeft: false, padRight: false, children: {} };
+      info.level = Math.max(info.level, level);
+      if (container.start === contained.start) info.padLeft = true;
+      if (container.end === contained.end) info.padRight = true;
+      if (key !== containedKey) info.children[containedKey] = true;
+      containers[key] = info;
+    }
+    function compareNoteOrder(a, b) {
       var la = a.end - a.start;
       var lb = b.end - b.start;
       if (a.start !== b.start) return a.start - b.start;
       if (la !== lb) return lb - la;
-      if (a.note_id !== b.note_id) return a.note_id - b.note_id;
+      if (a.note_id !== b.note_id) {
+        if (typeof a.note_id === "number" && typeof b.note_id === "number") {
+          return a.note_id - b.note_id;
+        }
+        return String(a.note_id).localeCompare(String(b.note_id));
+      }
+      return (a.anchor_index || 0) - (b.anchor_index || 0);
+    }
+    for (var ni = 0; ni < userNotes.length; ni++) {
+      var note = userNotes[ni];
+      for (var di = 0; di < diffs.length; di++) {
+        var diff = diffs[di];
+        if (note.start >= diff.end || diff.start >= note.end) continue;
+        var same = note.start === diff.start && note.end === diff.end;
+        var noteContains = note.start <= diff.start && note.end >= diff.end;
+        var diffContains = diff.start <= note.start && diff.end >= note.end;
+        if (same || diffContains) setContainer(diff, note, 1);
+        else if (noteContains || isPartialNoteDiffCrossing(note, diff)) {
+          setContainer(note, diff, 1);
+        }
+      }
+    }
+    for (var ai = 0; ai < userNotes.length; ai++) {
+      for (var bi = ai + 1; bi < userNotes.length; bi++) {
+        var a = userNotes[ai];
+        var b = userNotes[bi];
+        if (decorationKey(a) === decorationKey(b) || a.start >= b.end || b.start >= a.end) continue;
+        var aContains = a.start <= b.start && a.end >= b.end;
+        var bContains = b.start <= a.start && b.end >= a.end;
+        var outer;
+        var inner;
+        if (aContains && !bContains) {
+          outer = a; inner = b;
+        } else if (bContains && !aContains) {
+          outer = b; inner = a;
+        } else if (compareNoteOrder(a, b) <= 0) {
+          outer = a; inner = b;
+        } else {
+          outer = b; inner = a;
+        }
+        setContainer(outer, inner, 1);
+      }
+    }
+    function resolveLevel(key, visiting) {
+      var info = containers[key];
+      if (!info) return 0;
+      if (info.resolved) return info.level;
+      if (visiting[key]) return info.level;
+      visiting[key] = true;
+      var level = Math.max(1, info.level);
+      Object.keys(info.children).forEach(function (childKey) {
+        level = Math.max(level, 1 + resolveLevel(childKey, visiting));
+      });
+      delete visiting[key];
+      info.level = level;
+      info.resolved = true;
+      return level;
+    }
+    Object.keys(containers).forEach(function (key) { resolveLevel(key, {}); });
+    return containers;
+  }
+
+  function addOverlapClass(classes, index, name) {
+    classes[index] += (classes[index] ? " " : "") + name;
+  }
+
+  function overlapPresentationForEdges(cover, containerKeys, isFirst, isLast) {
+    var classes = [];
+    var noteIndex = -1;
+    var diffIndex = -1;
+    for (var i = 0; i < cover.length; i++) {
+      var containerInfo = containerKeys[decorationKey(cover[i])];
+      var containerClass = "";
+      if (containerInfo) {
+        containerClass = "note-diff-container" +
+          (containerInfo.level > 1 ? " note-diff-outer-container" : "") +
+          (containerInfo.padLeft && isFirst(cover[i]) ? " note-diff-pad-left" : "") +
+          (containerInfo.padRight && isLast(cover[i]) ? " note-diff-pad-right" : "");
+      }
+      classes.push(containerClass);
+      if (cover.length > 1) addOverlapClass(classes, i, "note-overlap-intermediate");
+      if (!isFirst(cover[i])) addOverlapClass(classes, i, "note-overlap-open-left");
+      else if (containerInfo) addOverlapClass(classes, i, "note-overlap-exposed-left");
+      if (!isLast(cover[i])) addOverlapClass(classes, i, "note-overlap-open-right");
+      else if (containerInfo) addOverlapClass(classes, i, "note-overlap-exposed-right");
+      if (isDiffDecoration(cover[i])) diffIndex = i;
+      else noteIndex = i;
+    }
+    if (noteIndex < 0 || diffIndex < 0) return classes;
+    for (i = 0; i < cover.length; i++) {
+      if (i !== noteIndex && !isDiffDecoration(cover[i])) {
+        addOverlapClass(classes, i, "note-overlap-muted");
+      }
+    }
+    var note = cover[noteIndex];
+    var diff = cover[diffIndex];
+    var same = note.start === diff.start && note.end === diff.end;
+    if (same) {
+      addOverlapClass(classes, diffIndex, "note-diff-equal");
+    }
+    return classes;
+  }
+
+  function overlapPresentation(cover, containerKeys, segmentStart, segmentEnd) {
+    return overlapPresentationForEdges(
+      cover,
+      containerKeys,
+      function (note) { return segmentStart === note.start; },
+      function (note) { return segmentEnd === note.end; }
+    );
+  }
+
+  function overlapPaintStyle(note, containerKeys) {
+    var info = containerKeys[decorationKey(note)];
+    if (!info) return "";
+    var expand = (18 + (Math.max(1, info.level) - 1) * 16) / 100;
+    return "--note-overlap-expand:" + expand.toFixed(2).replace(/^0/, "") + "em;";
+  }
+
+  function nestOrder(notes, containerKeys) {
+    return notes.slice().sort(function (a, b) {
+      var aLevel = containerKeys[decorationKey(a)] ? containerKeys[decorationKey(a)].level : 0;
+      var bLevel = containerKeys[decorationKey(b)] ? containerKeys[decorationKey(b)].level : 0;
+      if (aLevel !== bLevel) return bLevel - aLevel;
+      if (isPartialNoteDiffCrossing(a, b)) {
+        return isDiffDecoration(a) ? 1 : -1;
+      }
+      var la = a.end - a.start;
+      var lb = b.end - b.start;
+      if (a.start !== b.start) return a.start - b.start;
+      if (la !== lb) return lb - la;
+      if (a.note_id !== b.note_id) {
+        if (isDiffDecoration(a) !== isDiffDecoration(b)) {
+          return isDiffDecoration(a) ? -1 : 1;
+        }
+        if (typeof a.note_id === "number" && typeof b.note_id === "number") {
+          return a.note_id - b.note_id;
+        }
+        return String(a.note_id).localeCompare(String(b.note_id));
+      }
       return a.anchor_index - b.anchor_index;
     });
   }
 
   function renderStyledPlain(source, styles, notes) {
     var intervals = noteIntervals(source, notes);
+    var containerKeys = containmentContainerKeys(notes);
     var bounds = { 0: true };
     bounds[source.length] = true;
     for (var ii = 0; ii < intervals.length; ii++) {
@@ -1037,7 +1493,7 @@
           seen[key] = true;
         }
       }
-      return nestOrder(hit);
+      return nestOrder(hit, containerKeys);
     }
 
     var segments = [];
@@ -1063,6 +1519,7 @@
       a = segments[si].a;
       b = segments[si].b;
       cover = segments[si].cover;
+      var overlapClasses = overlapPresentation(cover, containerKeys, a, b);
       var chunk = source.slice(a, b);
       var styledParts = [];
       var i = 0;
@@ -1082,23 +1539,38 @@
         i = j;
       }
       var inner = styledParts.join("");
+      if (
+        cover.length &&
+        containerKeys[decorationKey(cover[cover.length - 1])]
+      ) {
+        inner = '<span class="note-overlap-content">' + inner + "</span>";
+      }
       var opens = [];
       var closes = [];
       for (ci = 0; ci < cover.length; ci++) {
         note = cover[ci];
+        var diffDecoration = isDiffDecoration(note);
+        var bg = noteHighlightCssBg(note);
         var isAnchor =
           noteShowsCard(note) &&
           anchorSeg[note.note_id + ":" + note.anchor_index] === si;
         var anchor = isAnchor ? ' data-note-anchor="1"' : "";
         opens.push(
-          '<mark class="note-hl" data-note="' +
+          '<mark class="' +
+            decorationMarkClass(note) +
+            (overlapClasses[ci] ? " " + overlapClasses[ci] : "") +
+            '" data-note="' +
             note.note_id +
             '" data-anchor="' +
             note.anchor_index +
             '"' +
             anchor +
-            ' style="background-color:' +
-            escapeHtml(noteHighlightCssBg(note)) +
+            ' style="' +
+            overlapPaintStyle(note, containerKeys) +
+            (diffDecoration ? "--diff-highlight:" : "--note-highlight:") +
+            escapeHtml(bg) +
+            ";background-color:" +
+            escapeHtml(bg) +
             '">'
         );
         closes.push("</mark>");
@@ -1284,6 +1756,7 @@
       return n.start >= 0;
     });
     if (!matched.length) return htmlFrag;
+    var containerKeys = containmentContainerKeys(matched);
 
     var chunks = htmlTextChunks(htmlFrag);
     var textParts = [];
@@ -1328,6 +1801,9 @@
       return [n.start, -(n.end - n.start), n.note_id, n.anchor_index];
     }
     function cmpNest(a, b) {
+      var aLevel = containerKeys[decorationKey(a)] ? containerKeys[decorationKey(a)].level : 0;
+      var bLevel = containerKeys[decorationKey(b)] ? containerKeys[decorationKey(b)].level : 0;
+      if (aLevel !== bLevel) return bLevel - aLevel;
       var ka = nestKey(a);
       var kb = nestKey(b);
       for (var k = 0; k < ka.length; k++) {
@@ -1403,12 +1879,17 @@
     }
 
     var anchorPiece = {};
+    var firstPiece = {};
+    var lastPiece = {};
     for (var pi = 0; pi < pieces.length; pi++) {
       if (!pieces[pi].notes) continue;
       for (ni = 0; ni < pieces[pi].notes.length; ni++) {
         note = pieces[pi].notes[ni];
+        var pieceKey = decorationKey(note);
+        if (firstPiece[pieceKey] == null) firstPiece[pieceKey] = pi;
+        lastPiece[pieceKey] = pi;
         if (noteShowsCard(note))
-          anchorPiece[note.note_id + ":" + note.anchor_index] = pi;
+          anchorPiece[pieceKey] = pi;
       }
     }
 
@@ -1420,23 +1901,38 @@
         out.push(htmlPiece);
         continue;
       }
+      var overlapClasses = overlapPresentationForEdges(
+        notesHere2,
+        containerKeys,
+        function (candidate) { return firstPiece[decorationKey(candidate)] === pi; },
+        function (candidate) { return lastPiece[decorationKey(candidate)] === pi; }
+      );
+      if (containerKeys[decorationKey(notesHere2[notesHere2.length - 1])]) {
+        htmlPiece = '<span class="note-overlap-content">' + htmlPiece + "</span>";
+      }
       var opens = [];
       var closes = [];
       for (ni = 0; ni < notesHere2.length; ni++) {
         note = notesHere2[ni];
+        var diffDecoration = isDiffDecoration(note);
+        var bg = noteHighlightCssBg(note);
         var isAnchor =
           noteShowsCard(note) &&
-          anchorPiece[note.note_id + ":" + note.anchor_index] === pi;
+          anchorPiece[decorationKey(note)] === pi;
         var anchor = isAnchor ? ' data-note-anchor="1"' : "";
         opens.push(
-          '<mark class="note-hl" data-note="' +
+          '<mark class="' + decorationMarkClass(note) +
+            (overlapClasses[ni] ? " " + overlapClasses[ni] : "") +
+            '" data-note="' +
             note.note_id +
             '" data-anchor="' +
             note.anchor_index +
             '"' +
             anchor +
-            ' style="background-color:' +
-            escapeHtml(noteHighlightCssBg(note)) +
+            ' style="' + overlapPaintStyle(note, containerKeys) +
+            (diffDecoration ? "--diff-highlight:" : "--note-highlight:") +
+            escapeHtml(bg) +
+            ";background-color:" + escapeHtml(bg) +
             '">'
         );
         closes.push("</mark>");
@@ -1471,11 +1967,150 @@
     };
   }
 
+  function markdownDiffTokenIsMeaningful(raw) {
+    if (/^[\uE000-\uF8FF]$/u.test(raw)) return true;
+    if (/^\p{N}+$/u.test(raw)) return true;
+    return /^[\p{L}\p{M}\p{N}_]+$/u.test(raw) && Array.from(raw).length >= 2;
+  }
+
+  function markdownDiffTokenIsMatchable(raw) {
+    return /^[\uE000-\uF8FF]$/u.test(raw) || /^[\p{L}\p{M}\p{N}_]+$/u.test(raw);
+  }
+
+  function markdownDiffTokens(value, side) {
+    var rawTokens = String(value || "").match(
+      /[\uE000-\uF8FF]|[\p{L}\p{M}\p{N}_]+|(?:\r\n|[\r\n])|[^\S\r\n]+|\${1,2}|[^\p{L}\p{M}\p{N}_\s\uE000-\uF8FF$]+/gu
+    ) || [];
+    var tokens = rawTokens.map(function (raw) {
+      return {
+        raw: raw,
+        matchable: markdownDiffTokenIsMatchable(raw),
+        meaningful: markdownDiffTokenIsMeaningful(raw),
+        key: "",
+        mathDelimiterKey: "",
+      };
+    });
+    var openMath = null;
+    tokens.forEach(function (token, index) {
+      if (token.raw !== "$" && token.raw !== "$$") return;
+      var preceding = index ? tokens[index - 1].raw : "";
+      var slashCount = 0;
+      for (var slash = preceding.length - 1; slash >= 0 && preceding.charAt(slash) === "\\"; slash--) {
+        slashCount += 1;
+      }
+      if (slashCount % 2) return;
+      if (!openMath) {
+        openMath = { index: index, delimiter: token.raw };
+        return;
+      }
+      if (openMath.delimiter !== token.raw) return;
+      var interior = tokens.slice(openMath.index + 1, index).filter(function (item) {
+        return item.matchable;
+      });
+      var first = interior.length ? interior[0].raw : "";
+      // Keep delimiters stable when the tail of a formula changes. Including
+      // the last math token made an x -> y edit duplicate $$, backslashes,
+      // and adjacent punctuation in the readable source view.
+      var signature = token.raw + "\u0000" + first;
+      tokens[openMath.index].mathDelimiterKey = "math-open\u0000" + signature;
+      token.mathDelimiterKey = "math-close\u0000" + signature;
+      openMath = null;
+    });
+    var previous = "";
+    var next = new Array(tokens.length);
+    for (var i = tokens.length - 1; i >= 0; i--) {
+      next[i] = previous;
+      if (tokens[i].matchable) previous = tokens[i].raw;
+    }
+    previous = "";
+    tokens.forEach(function (token, index) {
+      token.previousMatchable = previous;
+      token.nextMatchable = next[index];
+      if (token.mathDelimiterKey) return;
+      if (token.matchable) {
+        token.key = "word\u0000" + token.raw;
+        previous = token.raw;
+        return;
+      }
+      token.key = "unmatched\u0000" + side + "\u0000" + index;
+    });
+    return tokens;
+  }
+
+  function markdownUnicodeWordDiff(baseValue, headValue, options) {
+    var baseTokens = markdownDiffTokens(baseValue, "base");
+    var headTokens = markdownDiffTokens(headValue, "head");
+    var changes = JsDiff.diffArrays(baseTokens, headTokens, {
+      timeout: options && options.timeout,
+      maxEditLength: options && options.maxEditLength,
+      comparator: function (base, head) {
+        if (base.mathDelimiterKey || head.mathDelimiterKey) {
+          return !!base.mathDelimiterKey && base.mathDelimiterKey === head.mathDelimiterKey;
+        }
+        if (base.matchable || head.matchable) {
+          return base.matchable && head.matchable && base.raw === head.raw;
+        }
+        if (base.raw !== head.raw) return false;
+        if (/^\s+$/u.test(base.raw)) return true;
+        // Punctuation can follow a neighbouring word, but it cannot form a
+        // sparse anchor by itself. Matching either neighbour is enough to
+        // retain a shared ')' or '\\' when the other side is the actual edit.
+        return !!(
+          (base.previousMatchable && base.previousMatchable === head.previousMatchable) ||
+          (base.nextMatchable && base.nextMatchable === head.nextMatchable)
+        );
+      },
+    });
+    if (!changes) return null;
+    var baseMeaningful = baseTokens.filter(function (token) { return token.meaningful; }).length;
+    var headMeaningful = headTokens.filter(function (token) { return token.meaningful; }).length;
+    var commonMeaningful = 0;
+    var changeGroups = 0;
+    var inChange = false;
+    var firstChange = -1;
+    var lastChange = -1;
+    changes.forEach(function (change, index) {
+      if (change.added || change.removed) {
+        if (!inChange) changeGroups += 1;
+        inChange = true;
+        if (firstChange < 0) firstChange = index;
+        lastChange = index;
+      } else {
+        inChange = false;
+        commonMeaningful += change.value.filter(function (token) { return token.meaningful; }).length;
+      }
+    });
+    var maxInteriorCommon = 0;
+    changes.forEach(function (change, index) {
+      if (index <= firstChange || index >= lastChange || change.added || change.removed) return;
+      maxInteriorCommon = Math.max(
+        maxInteriorCommon,
+        change.value.filter(function (token) { return token.meaningful; }).length
+      );
+    });
+    var coverage = commonMeaningful / Math.max(baseMeaningful, headMeaningful, 1);
+    var split = (baseMeaningful >= 8 && headMeaningful >= 8 && coverage < 0.35) ||
+      (changeGroups >= 3 && maxInteriorCommon < 2);
+    return {
+      changes: changes.map(function (change) {
+        return {
+          value: change.value.map(function (token) { return token.raw; }).join(""),
+          added: !!change.added,
+          removed: !!change.removed,
+        };
+      }),
+      split: split,
+      coverage: coverage,
+      changeGroups: changeGroups,
+    };
+  }
+
   function markdownWordDecorations(baseSource, headSource) {
-    var changes = JsDiff.diffWordsWithSpace(String(baseSource || ""), String(headSource || ""), {
+    var result = markdownUnicodeWordDiff(String(baseSource || ""), String(headSource || ""), {
       timeout: 250,
       maxEditLength: 8000,
     });
+    var changes = result && result.changes;
     if (!changes) {
       changes = [];
       if (baseSource) changes.push({ value: String(baseSource), removed: true });
@@ -1500,6 +2135,74 @@
       }
     });
     return { base: base, head: head };
+  }
+
+  function readableMarkdownSourceVariant(baseSource, headSource) {
+    var result = markdownUnicodeWordDiff(
+      String(baseSource || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n"),
+      String(headSource || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n"),
+      { timeout: 250, maxEditLength: 8000 }
+    );
+    if (!result || result.split) return null;
+    var source = "";
+    var absoluteRuns = [];
+    result.changes.forEach(function (change) {
+      var value = String(change.value || "");
+      var start = source.length;
+      source += value;
+      if (value && (change.removed || change.added)) {
+        absoluteRuns.push({
+          status: change.removed ? "-" : "+",
+          start: start,
+          end: source.length,
+        });
+      }
+    });
+    var sourceLines = source.split("\n");
+    if (sourceLines.length && sourceLines[sourceLines.length - 1] === "") sourceLines.pop();
+    var statuses = [];
+    var inlineRuns = [];
+    var offset = 0;
+    sourceLines.forEach(function (line) {
+      var lineEnd = offset + line.length;
+      var runs = [];
+      absoluteRuns.forEach(function (run) {
+        var start = Math.max(offset, run.start);
+        var end = Math.min(lineEnd, run.end);
+        if (end <= start) return;
+        runs.push({ status: run.status, start: start - offset, end: end - offset });
+      });
+      statuses.push(runs.length ? "~" : " ");
+      inlineRuns.push(runs.length ? runs : null);
+      offset = lineEnd + 1;
+    });
+    return {
+      source: source,
+      diff: { status: "change", lines: statuses, inline_runs: inlineRuns },
+    };
+  }
+
+  function markdownSourceDiffSides(source, diff) {
+    var sourceLines = String(source || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+    if (sourceLines.length && sourceLines[sourceLines.length - 1] === "") sourceLines.pop();
+    var base = [];
+    var head = [];
+    sourceLines.forEach(function (line, index) {
+      var status = (diff.lines || [])[index] || " ";
+      if (status === "-") base.push(line);
+      else if (status === "+") head.push(line);
+      else if (status === "~") {
+        base.push(inlineSideLine(line, (diff.inline_runs || [])[index], "-").text);
+        head.push(inlineSideLine(line, (diff.inline_runs || [])[index], "+").text);
+      } else {
+        base.push(line);
+        head.push(line);
+      }
+    });
+    return {
+      base: base.length ? base.join("\n") + "\n" : "",
+      head: head.length ? head.join("\n") + "\n" : "",
+    };
   }
 
   function restoreMarkdownBlockMath(raw, math) {
@@ -1589,10 +2292,10 @@
     b = String(b || "");
     if (a === b) return 1;
     if (!a || !b) return 0;
-    var changes = JsDiff.diffWordsWithSpace(a, b, { timeout: 100, maxEditLength: 4000 });
-    if (!changes) return 0;
+    var result = markdownUnicodeWordDiff(a, b, { timeout: 100, maxEditLength: 4000 });
+    if (!result) return 0;
     var common = 0;
-    changes.forEach(function (change) {
+    result.changes.forEach(function (change) {
       if (!change.added && !change.removed) common += String(change.value || "").length;
     });
     return common / Math.max(a.length, b.length, 1);
@@ -1603,6 +2306,21 @@
     if (base.type === "heading" && base.depth !== head.depth) return false;
     if (base.type === "list" && base.ordered !== head.ordered) return false;
     return true;
+  }
+
+  function visibleHtmlSimilarity(baseHtml, headHtml) {
+    var atomized = atomizeMarkdownMathPair(baseHtml, headHtml);
+    var similarity = visibleSimilarity(
+      renderedVisibleText(atomized.base),
+      renderedVisibleText(atomized.head)
+    );
+    // Two math-bearing blocks remain plausible partners even when the formulas
+    // are too different for structural inline alignment. Pairing them lets the
+    // renderer show a complete old-formula/new-formula replacement in place.
+    if (markdownMathSpans(baseHtml).length && markdownMathSpans(headHtml).length) {
+      similarity = Math.max(similarity, 0.1);
+    }
+    return similarity;
   }
 
   function alignSimilarSequences(baseItems, headItems, options) {
@@ -1679,36 +2397,146 @@
       },
       compatible: blocksCompatible,
       similarity: function (base, head) {
-        return visibleSimilarity(
-          renderedVisibleText(markdownToHtml(base.raw)),
-          renderedVisibleText(markdownToHtml(head.raw))
-        );
+        return visibleHtmlSimilarity(markdownToHtml(base.raw), markdownToHtml(head.raw));
       },
       threshold: 0.1,
     });
   }
 
+  function markdownMathSpans(html) {
+    var spans = [];
+    String(html || "").replace(
+      /<span class="tex-math" data-tex="([^"]*)">[\s\S]*?<\/span>/g,
+      function (whole, encodedTex, offset) {
+        spans.push({ whole: whole, tex: unescapeHtml(encodedTex), offset: offset });
+        return whole;
+      }
+    );
+    return spans;
+  }
+
+  function alignMarkdownMathSpans(baseSpans, headSpans) {
+    var n = baseSpans.length;
+    var m = headSpans.length;
+    var dp = new Array(n + 1);
+    var back = new Array(n + 1);
+    var comparisons = new Array(n);
+    for (var i = 0; i <= n; i++) {
+      dp[i] = new Array(m + 1).fill(Infinity);
+      back[i] = new Array(m + 1).fill(null);
+      if (i < n) comparisons[i] = new Array(m);
+    }
+    dp[0][0] = 0;
+    for (i = 1; i <= n; i++) {
+      dp[i][0] = i;
+      back[i][0] = "delete";
+    }
+    for (var j = 1; j <= m; j++) {
+      dp[0][j] = j;
+      back[0][j] = "add";
+    }
+    for (i = 1; i <= n; i++) {
+      for (j = 1; j <= m; j++) {
+        var del = dp[i - 1][j] + 1;
+        var add = dp[i][j - 1] + 1;
+        var best = del;
+        var kind = "delete";
+        if (add < best) {
+          best = add;
+          kind = "add";
+        }
+        var comparison = LatexDiff.compareFormulas(baseSpans[i - 1].tex, headSpans[j - 1].tex);
+        comparisons[i - 1][j - 1] = comparison;
+        if (comparison.kind !== "replace") {
+          var pairCost = dp[i - 1][j - 1] + (comparison.kind === "equal" ? 0 : 0.9);
+          if (pairCost <= best) {
+            best = pairCost;
+            kind = "pair";
+          }
+        }
+        dp[i][j] = best;
+        back[i][j] = kind;
+      }
+    }
+    var ops = [];
+    i = n;
+    j = m;
+    while (i || j) {
+      kind = back[i][j];
+      if (kind === "pair" && i && j) {
+        ops.push({
+          type: "pair",
+          baseIndex: i - 1,
+          headIndex: j - 1,
+          comparison: comparisons[i - 1][j - 1],
+        });
+        i--;
+        j--;
+      } else if (kind === "delete" && i) {
+        ops.push({ type: "delete", baseIndex: --i });
+      } else {
+        ops.push({ type: "add", headIndex: --j });
+      }
+    }
+    return ops.reverse();
+  }
+
+  function markdownLatexDiffSpan(comparison) {
+    var additionsAttr = comparison.additionsTex
+      ? ' data-latex-diff-additions-tex="' + escapeHtml(comparison.additionsTex) + '"'
+      : "";
+    return (
+      '<span class="tex-math tex-math-diff" data-tex="' + escapeHtml(comparison.headRaw) +
+      '" data-latex-diff-base="' + escapeHtml(comparison.baseRaw) +
+      '" data-latex-diff-tex="' + escapeHtml(comparison.diffTex) + '"' + additionsAttr + '>' +
+      escapeHtml(comparison.headRaw) + "</span>"
+    );
+  }
+
   function atomizeMarkdownMathPair(baseHtml, headHtml) {
+    var baseSpans = markdownMathSpans(baseHtml);
+    var headSpans = markdownMathSpans(headHtml);
+    var baseKeys = new Array(baseSpans.length);
+    var headKeys = new Array(headSpans.length);
     var atoms = {};
-    var keys = {};
     var next = 0;
-    function atomize(html, side) {
+    var needsAtomRender = false;
+    alignMarkdownMathSpans(baseSpans, headSpans).forEach(function (op) {
+      var key = String.fromCharCode(0xe000 + next++);
+      if (op.type === "pair") {
+        var baseSpan = baseSpans[op.baseIndex];
+        var headSpan = headSpans[op.headIndex];
+        baseKeys[op.baseIndex] = key;
+        headKeys[op.headIndex] = key;
+        atoms[key] = {
+          tex: headSpan.tex,
+          base: baseSpan.whole,
+          head: op.comparison.kind === "inline"
+            ? markdownLatexDiffSpan(op.comparison)
+            : headSpan.whole,
+        };
+        if (baseSpan.whole !== headSpan.whole || op.comparison.kind === "inline") needsAtomRender = true;
+      } else if (op.type === "delete") {
+        baseKeys[op.baseIndex] = key;
+        atoms[key] = { tex: baseSpans[op.baseIndex].tex, base: baseSpans[op.baseIndex].whole, head: null };
+      } else {
+        headKeys[op.headIndex] = key;
+        atoms[key] = { tex: headSpans[op.headIndex].tex, base: null, head: headSpans[op.headIndex].whole };
+      }
+    });
+    function atomize(html, spans, keys) {
+      var index = 0;
       return String(html || "").replace(
         /<span class="tex-math" data-tex="([^"]*)">[\s\S]*?<\/span>/g,
-        function (whole, encodedTex) {
-          var tex = unescapeHtml(encodedTex);
-          var key = keys[tex];
-          if (!key) {
-            key = String.fromCharCode(0xe000 + next++);
-            keys[tex] = key;
-            atoms[key] = { tex: tex, base: null, head: null };
-          }
-          atoms[key][side] = whole;
-          return key;
-        }
+        function () { return keys[index++]; }
       );
     }
-    return { base: atomize(baseHtml, "base"), head: atomize(headHtml, "head"), atoms: atoms };
+    return {
+      base: atomize(baseHtml, baseSpans, baseKeys),
+      head: atomize(headHtml, headSpans, headKeys),
+      atoms: atoms,
+      needsAtomRender: needsAtomRender,
+    };
   }
 
   function visibleHtmlModel(html) {
@@ -1749,12 +2577,13 @@
     var atomized = atomizeMarkdownMathPair(baseHtml, headHtml);
     var baseModel = visibleHtmlModel(atomized.base);
     var headModel = visibleHtmlModel(atomized.head);
-    if (baseModel.visible === headModel.visible) return headHtml;
-    var changes = JsDiff.diffWordsWithSpace(baseModel.visible, headModel.visible, {
+    if (baseModel.visible === headModel.visible && !atomized.needsAtomRender) return headHtml;
+    var wordDiff = markdownUnicodeWordDiff(baseModel.visible, headModel.visible, {
       timeout: 250,
       maxEditLength: 8000,
     });
-    if (!changes) return null;
+    if (!wordDiff || wordDiff.split) return null;
+    var changes = wordDiff.changes;
     var additions = new Array(headModel.visible.length).fill(false);
     var insertions = {};
     var headOffset = 0;
@@ -1854,7 +2683,7 @@
     var ops = alignSimilarSequences(baseItems, headItems, {
       equal: function (base, head) { return base.inner === head.inner; },
       similarity: function (base, head) {
-        return visibleSimilarity(renderedVisibleText(base.inner), renderedVisibleText(head.inner));
+        return visibleHtmlSimilarity(base.inner, head.inner);
       },
       threshold: 0.08,
     });
@@ -1864,7 +2693,13 @@
       if (op.type === "equal") return op.head.whole;
       if (op.type === "pair") {
         var merged = mergeRenderedHtml(op.base.inner, op.head.inner);
-        return op.head.openTag + (merged == null ? op.head.inner : merged) + op.head.closeTag;
+        if (merged == null) {
+          return addHtmlClass(op.base.openTag, "markdown-diff-list-item-old") +
+            op.base.inner + op.base.closeTag +
+            addHtmlClass(op.head.openTag, "markdown-diff-list-item-new") +
+            op.head.inner + op.head.closeTag;
+        }
+        return op.head.openTag + merged + op.head.closeTag;
       }
       if (op.type === "delete") {
         return addHtmlClass(op.base.openTag, "markdown-diff-list-item-old") + op.base.inner + op.base.closeTag;
@@ -1880,7 +2715,11 @@
     var merged = baseBlock.type === "list"
       ? mergeRenderedLists(baseHtml, headHtml)
       : mergeRenderedHtml(baseHtml, headHtml);
-    if (merged == null || (renderedVisibleText(baseHtml) === renderedVisibleText(headHtml) && baseHtml !== headHtml)) {
+    if (merged == null) {
+      return markdownDiffSideHtml(baseBlock.raw, "old", []) +
+        markdownDiffSideHtml(headBlock.raw, "new", []);
+    }
+    if (renderedVisibleText(baseHtml) === renderedVisibleText(headHtml) && baseHtml !== headHtml) {
       var decorations = markdownWordDecorations(baseBlock.raw, headBlock.raw);
       return markdownDiffSideHtml(baseBlock.raw, "old", decorations.base) +
         markdownDiffSideHtml(headBlock.raw, "new", decorations.head);
@@ -1889,7 +2728,15 @@
   }
 
   function markdownVisualSignature(html) {
-    return htmlTextChunks(html).map(function (chunk) {
+    var normalizedMath = String(html || "").replace(
+      /<span class="tex-math" data-tex="([^"]*)">[\s\S]*?<\/span>/g,
+      function (whole, encodedTex) {
+        var tex = unescapeHtml(encodedTex);
+        var key = LatexDiff.semanticKey(tex);
+        return key == null ? whole : '<span class="tex-math">' + escapeHtml(key) + "</span>";
+      }
+    );
+    return htmlTextChunks(normalizedMath).map(function (chunk) {
       if (chunk[0] === "tag") return chunk[1];
       return unescapeHtml(chunk[1]).replace(/\s+/g, " ");
     }).join("").replace(/>\s+</g, "><").trim();
@@ -1980,7 +2827,6 @@
       maths.push({ start: m.index, end: m.index + m[0].length, raw: m[0] });
       if (m[0].length === 0) MATH_RE.lastIndex++;
     }
-    var v2s = [];
     var visibleChars = [];
     var i = 0;
     var mathI = 0;
@@ -1991,17 +2837,18 @@
         var raw = maths[mathI].raw;
         for (var k = 0; k < raw.length; k++) {
           visibleChars.push(raw[k]);
-          v2s.push(a + k);
         }
         i = b;
         mathI += 1;
         continue;
       }
       visibleChars.push(source[i]);
-      v2s.push(i);
       i += 1;
     }
-    return { visible: visibleChars.join(""), v2s: v2s };
+    // The current projection is identity. Store that fact instead of one JSON
+    // integer per source character; the viewer expands indices only if it
+    // reaches the markdown-selection fallback.
+    return { visible: visibleChars.join(""), identity: true };
   }
 
   function sourceText(cell) {
@@ -2354,7 +3201,8 @@
         var run = runs[j];
         if (!run || run.end <= run.start) continue;
         spans.push({
-          note_id: "__diff_" + (run.status === "-" ? "del" : "add") + "_" + serial++,
+          note_id: "__diff_" + (run.status === "-" ? "del" : "add") +
+            "_line_" + (i + 1) + "_" + serial++,
           color: run.status === "-" ? "#ffcdd2" : "#c8e6c9",
           opacity: 1,
           comment: "",
@@ -2368,6 +3216,90 @@
       offset += lines[i].length + 1;
     }
     return spans;
+  }
+
+  function diffProjectionToRight(displaySource, diff, rightSource) {
+    displaySource = String(displaySource || "");
+    rightSource = String(rightSource || "");
+    if (!diff || !Array.isArray(diff.lines)) return null;
+    var included = new Array(displaySource.length).fill(true);
+    var lines = displaySource.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+    var offset = 0;
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      var status = diff.lines[i] || " ";
+      if (status === "-") {
+        for (var j = offset; j < offset + line.length; j++) included[j] = false;
+      } else if (status === "~") {
+        var runs = (diff.inline_runs && diff.inline_runs[i]) || [];
+        for (var ri = 0; ri < runs.length; ri++) {
+          var run = runs[ri];
+          if (!run || run.status !== "-") continue;
+          var a = Math.max(0, Math.min(line.length, Number(run.start) || 0));
+          var b = Math.max(a, Math.min(line.length, Number(run.end) || 0));
+          for (j = offset + a; j < offset + b; j++) included[j] = false;
+        }
+      }
+      var newline = offset + line.length;
+      if (newline < displaySource.length && status === "-") included[newline] = false;
+      offset = newline + 1;
+    }
+    var projected = "";
+    var displayForProjected = [];
+    for (i = 0; i < displaySource.length; i++) {
+      if (!included[i]) continue;
+      displayForProjected.push(i);
+      projected += displaySource[i];
+    }
+    if (projected === rightSource + "\n" && displayForProjected.length) {
+      displayForProjected.pop();
+      projected = projected.slice(0, -1);
+    }
+    var displayForRight = new Array(rightSource.length).fill(-1);
+    var rightOffset = 0;
+    for (i = 0; i < projected.length; i++) {
+      var found = rightSource.indexOf(projected.charAt(i), rightOffset);
+      if (found < 0) {
+        if (i === projected.length - 1 && projected.charAt(i) === "\n") break;
+        return null;
+      }
+      displayForRight[found] = displayForProjected[i];
+      rightOffset = found + 1;
+    }
+    return {
+      rightRangeToDisplay: function (start, end) {
+        if (!(end > start) || start < 0 || end > displayForRight.length) return null;
+        var first = -1;
+        var last = -1;
+        for (var i = start; i < end; i++) {
+          var di = displayForRight[i];
+          if (di < 0) continue;
+          if (first < 0) first = di;
+          last = di;
+        }
+        return first < 0 ? null : { start: first, end: last + 1 };
+      },
+    };
+  }
+
+  function projectMatchedSpansToDiffSource(displaySource, diff, rightSource, matched) {
+    displaySource = String(displaySource || "");
+    rightSource = String(rightSource || "");
+    if (!diff || displaySource === rightSource) return matched.slice();
+    var projection = diffProjectionToRight(displaySource, diff, rightSource);
+    if (!projection) return [];
+    var projected = [];
+    for (var i = 0; i < matched.length; i++) {
+      var range = projection.rightRangeToDisplay(matched[i].start, matched[i].end);
+      if (!range) continue;
+      projected.push(noteSpanForAnchor(
+        matched[i],
+        matched[i].anchor_index,
+        range.start,
+        range.end
+      ));
+    }
+    return projected;
   }
 
   function inlineSideLine(line, runs, side) {
@@ -2604,28 +3536,72 @@
       var markdownBaseSource = String(diff.base_source || "");
       var markdownHeadSource = String(diff.right_source || "");
       var semantic = renderMarkdownSemanticDiff(markdownBaseSource, markdownHeadSource);
-      var markdownDecorations = diffDecorationSpans(src, diff);
-      var markdownSourceNotes = diff && diff.right_source != null
-        ? markdownDecorations
-        : matched.concat(markdownDecorations);
+      var markdownSourceVariant = readableMarkdownSourceVariant(
+        markdownBaseSource,
+        markdownHeadSource
+      ) || { source: src, diff: diff };
+      diff.readable_source = {
+        source: markdownSourceVariant.source,
+        status: markdownSourceVariant.diff.status,
+        lines: markdownSourceVariant.diff.lines,
+        inline_runs: markdownSourceVariant.diff.inline_runs,
+      };
+      var markdownDecorations = diffDecorationSpans(
+        markdownSourceVariant.source,
+        markdownSourceVariant.diff
+      );
+      var markdownSourceNotes = projectMatchedSpansToDiffSource(
+        markdownSourceVariant.source,
+        markdownSourceVariant.diff,
+        markdownHeadSource,
+        matched
+      ).concat(markdownDecorations);
       var markdownSourceHtml = markDiffDecorationClasses(
-        renderPlainWithNotes(src, markdownSourceNotes)
+        renderPlainWithNotes(markdownSourceVariant.source, markdownSourceNotes)
       );
       var markdownRightHtml = renderPlainWithNotes(markdownHeadSource, matched);
       var markdownFiltered = namedDiffVariant(diff, "filtered");
+      if (markdownFiltered) {
+        var markdownFilteredSides = markdownSourceDiffSides(
+          markdownFiltered.source,
+          markdownFiltered.diff
+        );
+        markdownFiltered = readableMarkdownSourceVariant(
+          markdownFilteredSides.base,
+          markdownFilteredSides.head
+        ) || markdownFiltered;
+        if (diff.variants && diff.variants.filtered) {
+          diff.variants.filtered.readable_source = {
+            source: markdownFiltered.source,
+            status: markdownFiltered.diff.status,
+            lines: markdownFiltered.diff.lines,
+            inline_runs: markdownFiltered.diff.inline_runs,
+          };
+        }
+      }
       var markdownAdditions = additionsOnlyVariant(
-        markdownFiltered ? markdownFiltered.source : src,
-        markdownFiltered ? markdownFiltered.diff : diff
+        markdownFiltered ? markdownFiltered.source : markdownSourceVariant.source,
+        markdownFiltered ? markdownFiltered.diff : markdownSourceVariant.diff
       );
       var markdownFilteredNotes = markdownFiltered
-        ? matchCellSourceAnchors(markdownFiltered.source, allNotes, cellId)
+        ? projectMatchedSpansToDiffSource(
+            markdownFiltered.source,
+            markdownFiltered.diff,
+            markdownHeadSource,
+            matched
+          )
         : [];
       var markdownAdditionsNotes = markdownAdditions
-        ? matchCellSourceAnchors(markdownAdditions.source, allNotes, cellId)
+        ? projectMatchedSpansToDiffSource(
+            markdownAdditions.source,
+            markdownAdditions.diff,
+            markdownHeadSource,
+            matched
+          )
         : [];
       var markdownSourceViews = wrapSourceWithOptionalGutter(
         markdownSourceHtml,
-        diff,
+        markdownSourceVariant.diff,
         markdownRightHtml,
         markdownFiltered
           ? {
@@ -2679,10 +3655,12 @@
     }
     if (ctype === "raw") {
       var rawDecorations = diffDecorationSpans(src, diff);
-      var rawDisplayNotes =
-        diff && diff.right_source != null
-          ? rawDecorations
-          : matched.concat(rawDecorations);
+      var rawDisplayNotes = projectMatchedSpansToDiffSource(
+        src,
+        diff,
+        noteSource,
+        matched
+      ).concat(rawDecorations);
       var annotated = markDiffDecorationClasses(
         renderPlainWithNotes(src, rawDisplayNotes)
       );
@@ -2696,10 +3674,20 @@
         rawFiltered ? rawFiltered.diff : diff
       );
       var rawFilteredNotes = rawFiltered
-        ? matchCellSourceAnchors(rawFiltered.source, allNotes, cellId)
+        ? projectMatchedSpansToDiffSource(
+            rawFiltered.source,
+            rawFiltered.diff,
+            noteSource,
+            matched
+          )
         : [];
       var rawAdditionsNotes = rawAdditions
-        ? matchCellSourceAnchors(rawAdditions.source, allNotes, cellId)
+        ? projectMatchedSpansToDiffSource(
+            rawAdditions.source,
+            rawAdditions.diff,
+            noteSource,
+            matched
+          )
         : [];
       inner = wrapSourceWithOptionalGutter(
         annotated,
@@ -2742,10 +3730,12 @@
     }
     if (ctype === "code") {
       var codeDecorations = diffDecorationSpans(src, diff);
-      var codeDisplayNotes =
-        diff && diff.right_source != null
-          ? codeDecorations
-          : matched.concat(codeDecorations);
+      var codeDisplayNotes = projectMatchedSpansToDiffSource(
+        src,
+        diff,
+        noteSource,
+        matched
+      ).concat(codeDecorations);
       var highlighted = markDiffDecorationClasses(
         highlightPythonWithNotes(src, codeDisplayNotes)
       );
@@ -2759,10 +3749,20 @@
         codeFiltered ? codeFiltered.diff : diff
       );
       var codeFilteredNotes = codeFiltered
-        ? matchCellSourceAnchors(codeFiltered.source, allNotes, cellId)
+        ? projectMatchedSpansToDiffSource(
+            codeFiltered.source,
+            codeFiltered.diff,
+            noteSource,
+            matched
+          )
         : [];
       var codeAdditionsNotes = codeAdditions
-        ? matchCellSourceAnchors(codeAdditions.source, allNotes, cellId)
+        ? projectMatchedSpansToDiffSource(
+            codeAdditions.source,
+            codeAdditions.diff,
+            noteSource,
+            matched
+          )
         : [];
       var ec = executionCount(cell);
       notePromptWidth("In[" + ec + "]:");
@@ -2857,9 +3857,18 @@
       var cell = notebook.cells[i];
       var diff = cellDiffMeta(cell);
       var filtered = diff && diff.variants && diff.variants.filtered;
+      var additionsBase = filtered && !filtered.hidden && filtered.readable_source
+        ? filtered.readable_source
+        : filtered && !filtered.hidden
+          ? filtered
+          : diff && diff.readable_source
+            ? diff.readable_source
+            : diff;
       var additions = additionsOnlyVariant(
-        filtered && !filtered.hidden ? String(filtered.source || "") : sourceText(cell),
-        filtered && !filtered.hidden ? filtered : diff
+        additionsBase && additionsBase.source != null
+          ? String(additionsBase.source)
+          : sourceText(cell),
+        additionsBase
       );
       if (!diff || !additions) continue;
       diff.variants = diff.variants || {};
@@ -2999,6 +4008,8 @@
     options.title = settings.title ||
       String(baseName).replace(/\.ipynb$/i, "") + " → " + String(headName).replace(/\.ipynb$/i, "");
     options.sourceName = settings.sourceName || baseName + " → " + headName;
+    options.baseNotebook = settings.baseNotebook || base;
+    options.baseSourceName = settings.baseSourceName || baseName;
     options.exportNotebook = settings.exportNotebook || head;
     options.exportSourceName = settings.exportSourceName || headName;
     options.noteStorageKey = settings.noteStorageKey || headName;
@@ -3015,6 +4026,7 @@
     var title = options.title != null ? options.title : "notebook";
     var sourceName = options.sourceName != null ? options.sourceName : "notebook.ipynb";
     var allowNotes = options.allowNotes !== false;
+    var compactHtml = options.compactHtml !== false;
     var chunk = renderNotebookChunk(nb, {
       startIndex: options.startIndex,
       endIndex: options.endIndex,
@@ -3027,13 +4039,20 @@
     var meta = nb.metadata || {};
     var nbEmbed = chunk.notebook;
     var exportEmbed = null;
-    if (!options.omitExportNotebook) {
+    if (!options.omitExportNotebook && options.exportNotebook) {
       exportEmbed = JSON.parse(
-        JSON.stringify(options.exportNotebook || nb)
+        JSON.stringify(options.exportNotebook)
       );
       ensureNotebookCellIds(exportEmbed);
       stripStoredNotes(exportEmbed);
       attachGeneratedDiffVariants(exportEmbed);
+    }
+    var baseEmbed = null;
+    if (!options.omitExportNotebook && options.baseNotebook) {
+      baseEmbed = JSON.parse(JSON.stringify(options.baseNotebook));
+      ensureNotebookCellIds(baseEmbed);
+      stripStoredNotes(baseEmbed);
+      attachGeneratedDiffVariants(baseEmbed);
     }
     var body = chunk.html;
 
@@ -3048,11 +4067,14 @@
 
     var bootstrap = {
       notebook: nbEmbed,
+      baseNotebook: baseEmbed,
+      baseSourceName: options.baseSourceName || null,
       exportNotebook: exportEmbed,
       exportSourceName: options.exportSourceName || sourceName,
       noteStorageKey: options.noteStorageKey || sourceName,
       notes: notesState,
       allowNotes: allowNotes,
+      allowNoteAnchors: options.allowNoteAnchors !== false,
       sourceName: sourceName,
       cellMarkdownHtml: cellMdHtml,
       cellProjections: cellProjections,
@@ -3073,6 +4095,12 @@
       noteConnectorThickness: normalizeNoteConnectorThickness(options.noteConnectorThickness),
       noteFocusHighlighting: options.noteFocusHighlighting === true,
       autoColorNotes: options.autoColorNotes === true,
+      showNoteCopyButtons: options.showNoteCopyButtons !== false,
+      defaultDownloadSettings: normalizeDefaultDownloadSettingsOption(
+        options.defaultDownloadSettings,
+        "defaultDownloadSettings"
+      ),
+      compactHtml: compactHtml,
       deferredOutputs: chunk.deferredOutputs.map(function (entry) {
         return { id: entry.id, cellId: entry.cellId, outputIndex: entry.outputIndex, height: entry.height };
       }),
@@ -3082,6 +4110,10 @@
       initialCellNumber: Number(options.initialCellNumber) || null,
     };
     var bootstrapJson = JSON.stringify(bootstrap).replace(/<\//g, "<\\/");
+    var bootstrapScript = compactHtml
+      ? compactBootstrapScript(bootstrap, body)
+      : "window.__IPYNB_TO_HTML__ = " + bootstrapJson + ";";
+    if (compactHtml) body = "";
 
     var katexCss =
       "https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css";
@@ -3095,6 +4127,28 @@
       "sha384-7zkQWkzuo3B5mTepMUcHkMB5jZaolc2xDwL6VFqjFALcbeS9Ggm/Yr2r3Dy4lfFg";
     var katexAutoIntegrity =
       "sha384-43gviWU0YVjaDtb/GhzOouOXtZMP/7XUzwPTstBeZFe/+rCMvRwr4yROQP43s0Xk";
+    var bundledKatex = typeof globalThis !== "undefined" && globalThis.NotedKatexAssets;
+    var hasBundledKatex = bundledKatex &&
+      typeof bundledKatex.css === "string" &&
+      typeof bundledKatex.js === "string" &&
+      typeof bundledKatex.autoRenderJs === "string";
+    var katexHead = hasBundledKatex
+      ? '<style data-bundled-katex="true">' +
+        bundledKatex.css.replace(/<\/style/gi, "<\\/style") +
+        "</style>\n"
+      : '<link rel="stylesheet" href="' + katexCss + '" integrity="' +
+        katexCssIntegrity + '" crossorigin="anonymous">\n';
+    var katexScripts = hasBundledKatex
+      ? '<script data-bundled-katex="true">' +
+        bundledKatex.js.replace(/<\/script/gi, "<\\/script") +
+        "</script>\n" +
+        '<script data-bundled-katex-auto-render="true">' +
+        bundledKatex.autoRenderJs.replace(/<\/script/gi, "<\\/script") +
+        "</script>\n"
+      : '<script src="' + katexJs + '" integrity="' + katexJsIntegrity +
+        '" crossorigin="anonymous"></script>\n' +
+        '<script src="' + katexAuto + '" integrity="' + katexAutoIntegrity +
+        '" crossorigin="anonymous"></script>\n';
     var sanitizeBoot =
       "window.HtmlSanitize = " +
       HtmlSanitize.factorySource.replace(/<\/script/gi, "<\\/script") +
@@ -3122,11 +4176,7 @@
       "<title>" +
       escapeHtml(title) +
       "</title>\n" +
-      '<link rel="stylesheet" href="' +
-      katexCss +
-      '" integrity="' +
-      katexCssIntegrity +
-      '" crossorigin="anonymous">\n' +
+      katexHead +
       "<style>" +
       CSS +
       CONTINUOUS_CELL_FLOW_CSS +
@@ -3180,6 +4230,10 @@
       '      <button type="button" class="sel-more" id="btn-attach-note-more" title="Other anchor types">...</button>\n' +
       '    </div>\n' +
       '  </div>\n' +
+      '  <div id="anchor-reselect-actions" class="sel-bar-actions" hidden>\n' +
+      '    <button type="button" class="primary" id="anchor-reselect-select">Select</button>\n' +
+      '    <button type="button" id="anchor-reselect-cancel">Cancel</button>\n' +
+      "  </div>\n" +
       '  <span id="sel-bar-multi-hint" class="sel-bar-multi-hint" hidden>Select other anchors and finish/cancel</span>\n' +
       "</div>\n\n" +
       '<div id="attach-pick-banner" class="attach-pick-banner" role="status" aria-live="polite" hidden>\n' +
@@ -3193,15 +4247,18 @@
       '    <h2 id="placement-modal-title">Other anchor types</h2>\n' +
       '    <p class="placement-attach-target" id="placement-attach-line" hidden>Attaching to: <strong id="placement-attach-label"></strong></p>\n' +
       '    <p class="placement-scope" id="placement-scope" hidden></p>\n' +
+      '    <div class="placement-step-label" id="placement-step-label">Choose anchor type</div>\n' +
       '    <div class="note-placement-row placement-choice-grid" id="placement-only-row">\n' +
       '      <label class="placement-selected-text"><input type="radio" name="placement-only" id="place-only-selection" value="selection" checked> Substring</label>\n' +
-      '      <label><input type="radio" name="placement-only" id="place-only-above" value="above"> Above this line</label>\n' +
-      '      <label><input type="radio" name="placement-only" id="place-only-below" value="below"> Below this line</label>\n' +
-      '      <label><input type="radio" name="placement-only" id="place-only-cell-above" value="cell-above"> Above this cell</label>\n' +
-      '      <label><input type="radio" name="placement-only" id="place-only-cell-below" value="cell-below"> Below this cell</label>\n' +
-      '      <label><input type="radio" name="placement-only" id="place-only-cell-range" value="cell-range"> Cell range</label>\n' +
+      '      <label class="placement-direction-option"><input type="radio" name="placement-only" id="place-only-above" value="above"> Above this line</label>\n' +
+      '      <label class="placement-direction-option"><input type="radio" name="placement-only" id="place-only-below" value="below"> Below this line</label>\n' +
+      '      <label class="placement-direction-option"><input type="radio" name="placement-only" id="place-only-cell-above" value="cell-above"> Above this cell</label>\n' +
+      '      <label class="placement-direction-option"><input type="radio" name="placement-only" id="place-only-cell-below" value="cell-below"> Below this cell</label>\n' +
+      '      <label class="placement-context-option"><input type="radio" name="placement-only" id="place-only-between-lines" value="between-lines"> In-between-lines</label>\n' +
+      '      <label class="placement-context-option"><input type="radio" name="placement-only" id="place-only-between-cells" value="between-cells"> In-between-cells</label>\n' +
+      '      <label><input type="radio" name="placement-only" id="place-only-cell-range" value="cell-range"> Cells range</label>\n' +
       "    </div>\n" +
-      '    <div class="preview" id="placement-preview" style="margin-top:0.55rem"></div>\n' +
+      '    <div class="preview placement-preview" id="placement-preview" aria-live="polite"></div>\n' +
       '    <div class="actions">\n' +
       '      <button type="button" id="placement-cancel">Cancel</button>\n' +
       '      <button type="button" class="primary" id="placement-confirm">Continue</button>\n' +
@@ -3263,40 +4320,30 @@
       '    <div class="row">\n' +
       '      <input type="range" id="note-opacity" min="0" max="1" step="0.001" value="0.7" style="flex:1">\n' +
       "    </div>\n" +
-      '    <label for="note-occurrence">Occurrence (0 = first match)</label>\n' +
-      '    <input type="number" id="note-occurrence" min="0" step="1" value="0">\n' +
-      "    <label>Substring</label>\n" +
-      '    <div class="preview" id="note-preview"></div>\n' +
       '    <div id="note-anchors-panel" class="note-anchors-panel" hidden>\n' +
-      "      <label>Attached substrings</label>\n" +
+      '      <div class="note-anchors-heading">\n' +
+      "        <label>Anchors</label>\n" +
+      '        <button type="button" id="note-add-anchor">Add anchor</button>\n' +
+      "      </div>\n" +
       '      <ul id="note-anchors-list" class="note-anchors-list"></ul>\n' +
       '      <div class="hint" style="margin-top:0.35rem;font-size:0.75rem;color:var(--muted)">\n' +
-      "        Unattach removes one highlight. Unattaching the last one deletes the note.\n" +
+      "        Add anchor attaches another location. Reselect replaces one anchor. Unattach removes it; removing the last anchor deletes the note.\n" +
       "      </div>\n" +
       "    </div>\n" +
       '    <div class="actions">\n' +
       '      <button type="button" id="modal-delete" class="danger" style="display:none;margin-right:auto">Delete</button>\n' +
+      '      <button type="button" id="modal-paste-note">Paste note</button>\n' +
       '      <button type="button" id="modal-cancel">Cancel</button>\n' +
       '      <button type="button" class="primary" id="modal-save">Save</button>\n' +
       "    </div>\n" +
-      '    <div class="shortcut-hint">Shortcuts: Ctrl/Cmd+Enter save · Esc cancel · Delete delete note (edit only). Enter saves outside the comment box; Enter in the comment inserts a newline.</div>\n' +
+      '    <div class="shortcut-hint">Shortcuts: Ctrl/Cmd+V paste note · Ctrl/Cmd+Enter save · Esc cancel · Delete delete note (edit only). Enter saves outside the comment box; Enter in the comment inserts a newline.</div>\n' +
       "  </div>\n" +
       "</div>\n\n" +
-      "<script>\n" +
-      "window.__IPYNB_TO_HTML__ = " +
-      bootstrapJson +
-      ";\n" +
+      '<script id="ipynb-to-html-bootstrap">\n' +
+      bootstrapScript +
+      "\n" +
       "</script>\n" +
-      '<script src="' +
-      katexJs +
-      '" integrity="' +
-      katexJsIntegrity +
-      '" crossorigin="anonymous"></script>\n' +
-      '<script src="' +
-      katexAuto +
-      '" integrity="' +
-      katexAutoIntegrity +
-      '" crossorigin="anonymous"></script>\n' +
+      katexScripts +
       "<script>\n" +
       sanitizeBoot +
       "</script>\n" +
@@ -3342,6 +4389,37 @@
     return nb;
   }
 
+  function embeddedStateFromHtml(html) {
+    var source = String(html || "");
+    var compactMarker = "window.__IPYNB_TO_HTML_COMPACT_PAYLOAD__ = ";
+    var compactStart = source.indexOf(compactMarker);
+    if (compactStart >= 0) {
+      var payloadStart = compactStart + compactMarker.length;
+      var payloadEnd = source.indexOf(";\n(", payloadStart);
+      if (payloadEnd < 0) throw new Error("Could not parse compact embedded notebook state");
+      var payload = JSON.parse(source.slice(payloadStart, payloadEnd));
+      function unpack(value) {
+        if (Array.isArray(value)) return value.map(unpack);
+        if (value && typeof value === "object") {
+          var keys = Object.keys(value);
+          if (keys.length === 1 && keys[0] === COMPACT_ASSET_KEY) {
+            return (payload.assets || [])[value[COMPACT_ASSET_KEY]] || "";
+          }
+          var copy = {};
+          keys.forEach(function (key) { copy[key] = unpack(value[key]); });
+          return copy;
+        }
+        return value;
+      }
+      return unpack(payload.state || {});
+    }
+    var marker = "window.__IPYNB_TO_HTML__ = ";
+    var start = source.indexOf(marker);
+    var end = source.indexOf(";\n</script>", start + marker.length);
+    if (start < 0 || end < 0) throw new Error("Could not parse embedded notebook state");
+    return JSON.parse(source.slice(start + marker.length, end));
+  }
+
   return {
     convertNotebookToHtml: convertNotebookToHtml,
     convertSettingsToHtml: convertSettingsToHtml,
@@ -3352,6 +4430,7 @@
     notesFromNotebook: notesFromNotebook,
     loadNotebookJson: loadNotebookJson,
     validateNotebook: validateNotebook,
+    embeddedStateFromHtml: embeddedStateFromHtml,
     markdownToHtml: markdownToHtml,
     highlightPython: highlightPython,
     findNthOccurrence: findNthOccurrence,
@@ -3386,6 +4465,7 @@ if (typeof require !== "undefined" && typeof module !== "undefined" && require.m
           "       [--diff base.ipynb]\n" +
           "       [--diff-initial-mode full|filtered|additions|off]\n" +
           "       [--hide-tall-outputs | --no-hide-tall-outputs]\n" +
+          "       [--compact-html | --no-compact-html]\n" +
           "Settings JSON: {\"notebook\":\"new.ipynb\",\"diff\":\"base.ipynb\",\"notes\":\"notes.json\"}\n"
       );
     }
@@ -3410,6 +4490,7 @@ if (typeof require !== "undefined" && typeof module !== "undefined" && require.m
         noteStorageKey: null,
         diffInitialMode: null,
         hideTallOutputs: true,
+        compactHtml: null,
       };
       var i = 0;
       while (i < argv.length) {
@@ -3454,6 +4535,10 @@ if (typeof require !== "undefined" && typeof module !== "undefined" && require.m
           args.hideTallOutputs = true;
         } else if (a === "--no-hide-tall-outputs") {
           args.hideTallOutputs = false;
+        } else if (a === "--compact-html") {
+          args.compactHtml = true;
+        } else if (a === "--no-compact-html") {
+          args.compactHtml = false;
         } else if (a === "-h" || a === "--help") {
           usage();
           process.exit(0);
@@ -3515,6 +4600,7 @@ if (typeof require !== "undefined" && typeof module !== "undefined" && require.m
         notebook: settingPath(data.notebook, "notebook"),
         diff: settingPath(data.diff, "diff"),
         notes: settingPath(notesValue, "notes"),
+        compactHtml: data.compactHtml == null ? null : data.compactHtml !== false,
       };
     }
 
@@ -3550,6 +4636,7 @@ if (typeof require !== "undefined" && typeof module !== "undefined" && require.m
         if (args.notebook == null) args.notebook = settings.notebook;
         if (args.diff == null) args.diff = settings.diff;
         if (args.notes == null) args.notes = settings.notes;
+        if (args.compactHtml == null) args.compactHtml = settings.compactHtml;
       }
       if (!args.notebook) throw new Error("settings.notebook is required");
       var nbPath = args.notebook;
@@ -3580,6 +4667,7 @@ if (typeof require !== "undefined" && typeof module !== "undefined" && require.m
         notes: notes,
         allowNotes: !args.readonlyNotes,
         hideTallOutputs: args.hideTallOutputs,
+        compactHtml: args.compactHtml !== false,
       };
       if (args.diff != null) {
         var base = loadNotebook(args.diff);
@@ -3601,6 +4689,8 @@ if (typeof require !== "undefined" && typeof module !== "undefined" && require.m
         convertOptions.sourceName = args.sourceName != null
           ? args.sourceName
           : baseName + " → " + headName;
+        convertOptions.baseNotebook = base;
+        convertOptions.baseSourceName = baseName;
         convertOptions.exportNotebook = nb;
         convertOptions.exportSourceName = args.exportSourceName || headName;
         convertOptions.noteStorageKey = args.noteStorageKey || headName;
