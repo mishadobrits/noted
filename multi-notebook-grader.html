@@ -385,8 +385,8 @@
           <div class="file-list" id="student-file-list" aria-live="polite"></div>
         </div>
         <label class="file-box tasks-file">
-          <strong>Task ranges JSON (optional)</strong>
-          <input type="file" id="task-file" accept="application/json,.json">
+          <strong>Task ranges JSON (required)</strong>
+          <input type="file" id="task-file" accept="application/json,.json" required>
           <span>Uses <code>start_cell_id</code>, inclusive <code>end_cell_id</code>, and <code>points</code>.</span>
         </label>
         <div class="file-box tasks-file">
@@ -403,7 +403,7 @@
         <button type="button" id="upload-settings">Upload settings</button>
         <input type="file" id="settings-file" accept="application/json,.json" hidden>
       </div>
-      <div class="status" id="load-status">Choose one base notebook and one or more student submissions.</div>
+      <div class="status" id="load-status">Choose a base notebook, student submissions, and a task ranges JSON file.</div>
     </div>
   </section>
 
@@ -515,7 +515,6 @@
   <script src="./katex/embedded-assets.js?v=inline-srcdoc-1"></script>
   <script src="./ipynb-to-html.js?v=note-anchor-settings-1"></script>
   <script src="./notebook-diff.js?v=standalone-diff-regex-1"></script>
-  <script src="./multi-notebook-tasks.js?v=multi-grader-4"></script>
   <script src="./multi-notebook-core.js?v=measured-output-4"></script>
   <script src="./multi-notebook-cache.js?v=decoded-neighbors-6"></script>
   <script src="./multi-notebook-grader.js?v=note-anchor-settings-1"></script>

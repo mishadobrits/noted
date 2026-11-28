@@ -2875,12 +2875,15 @@
         throw new Error(submission.name + " is not a notebook.");
       }
     });
+    if (!Array.isArray(taskDefinitions) || !taskDefinitions.length) {
+      throw new Error("Task ranges JSON must contain a non-empty array of tasks.");
+    }
+    var tasks = MultiNotebookCore.splitTasksByCellIds(base, taskDefinitions);
     state.base = base;
     state.baseName = baseName;
     state.baseIdentity = baseIdentity || baseName + ":" + base.cells.length;
     state.submissions = submissions;
-    state.tasks = MultiNotebookCore.splitTasksByCellIds(base, taskDefinitions || MultiNotebookTaskConfig);
-    if (!state.tasks.length) throw new Error("The task configuration is empty.");
+    state.tasks = tasks;
     state.taskIdentity = JSON.stringify(state.tasks.map(function (task) {
       return [task.headingCellId, task.endBoundaryCellId, task.points];
     }));
@@ -2914,6 +2917,11 @@
       setStatus("Choose one base notebook and at least one student submission.", true);
       return;
     }
+    if (!taskFile) {
+      setStatus("Choose a task ranges JSON file.", true);
+      taskInput.focus();
+      return;
+    }
     var notesByStudent;
     try {
       notesByStudent = pairNotesByName(studentFiles, notesFiles);
@@ -2922,10 +2930,7 @@
       return;
     }
     setStatus("Reading notebooks…", false);
-    Promise.all([readFile(baseFile), taskFile ? readFile(taskFile) : Promise.resolve(null)]).then(function (values) {
-      if (values[1] != null && !Array.isArray(values[1])) {
-        throw new Error("The task ranges JSON must contain an array.");
-      }
+    Promise.all([readFile(baseFile), readFile(taskFile)]).then(function (values) {
       var submissions = studentFiles.map(function (file, index) {
         return {
           name: file.name,
@@ -3142,7 +3147,7 @@
     app.hidden = true;
     setViewMode("notebooks");
     loader.hidden = false;
-    setStatus("Choose one base notebook and one or more student submissions.", false);
+    setStatus("Choose a base notebook, student submissions, and a task ranges JSON file.", false);
   });
 
   window.MultiNotebookGrader = {
