@@ -600,7 +600,7 @@
         deferredOutputs: heavyOutputs,
       });
       var artifact = {
-        version: 7,
+        version: 8,
         html: html,
         heavyOutputs: heavyOutputs,
         logicalByCellId: lookups.logicalByCellId,
@@ -639,7 +639,7 @@
       readSubmissionNotes(column),
     ]).then(function (values) {
       var cached = values[0];
-      if (cached && cached.version === 7 && typeof cached.html === "string" && Array.isArray(cached.heavyOutputs) &&
+      if (cached && cached.version === 8 && typeof cached.html === "string" && Array.isArray(cached.heavyOutputs) &&
           Array.isArray(cached.taskHasRawDiff) && Array.isArray(cached.rawDiffLogicalIndices)) {
         column.artifact = cached;
         column.artifactPromise = null;

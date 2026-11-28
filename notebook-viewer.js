@@ -6600,6 +6600,8 @@ async function makeHtmlSelfContained(html) {
   function deferredImagesReady(root) {
     const images = Array.from(root.querySelectorAll("img"));
     return Promise.all(images.map(function (image) {
+      // This output has already been scheduled. Its offscreen measurement host never enters the viewport.
+      image.loading = "eager";
       if (typeof image.decode === "function") return image.decode().catch(function () {});
       if (image.complete) return Promise.resolve();
       return new Promise(function (resolve) {
