@@ -62,6 +62,36 @@
     return ("00000000" + (h >>> 0).toString(16)).slice(-8);
   }
 
+  function generateCellId(cell, index, salt) {
+    cell = cell || {};
+    return fnv1a(
+      String(cell.cell_type || "") + "\0" + sourceText(cell) + "\0" +
+      String(index == null ? 0 : index) + "\0" + String(salt || 0)
+    );
+  }
+
+  function ensureNotebookCellIds(notebook) {
+    var cells = notebook && Array.isArray(notebook.cells) ? notebook.cells : [];
+    var seen = Object.create(null);
+    var reserved = Object.create(null);
+    for (var r = 0; r < cells.length; r++) {
+      var existing = cellIdOf(cells[r]);
+      if (existing) reserved[existing] = true;
+    }
+    for (var i = 0; i < cells.length; i++) {
+      var id = cellIdOf(cells[i]);
+      if (!id || seen[id]) {
+        var salt = 0;
+        do {
+          id = generateCellId(cells[i], i, salt++);
+        } while (seen[id] || reserved[id]);
+        cells[i].id = id;
+      }
+      seen[id] = true;
+    }
+    return notebook;
+  }
+
   function cellIdOf(cell) {
     return cell && typeof cell.id === "string" && cell.id.trim()
       ? cell.id.trim()
@@ -1200,6 +1230,8 @@
   function mergeNotebooks(baseNb, headNb, options) {
     options = options || {};
     if (!baseNb || !headNb) throw new Error("mergeNotebooks requires two notebooks");
+    ensureNotebookCellIds(baseNb);
+    ensureNotebookCellIds(headNb);
     var baseCells = Array.isArray(baseNb.cells) ? baseNb.cells : [];
     var headCells = Array.isArray(headNb.cells) ? headNb.cells : [];
     var mergeOptions = {
@@ -1426,6 +1458,7 @@
     diffSequences: diffSequences,
     alignNotebookCells: alignNotebookCells,
     alignKey: alignKey,
+    ensureNotebookCellIds: ensureNotebookCellIds,
     sourceText: sourceText,
     outputAnnotatableText: outputAnnotatableText,
     remapNotesBetweenNotebooks: remapNotesBetweenNotebooks,

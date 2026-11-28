@@ -168,6 +168,7 @@
     transform: translateY(0);
   }
   .columns-viewport { height: 100%; min-height: 0; overflow-x: auto; overflow-y: hidden; padding: 0.65rem; }
+  .columns-viewport[hidden], .table-view[hidden] { display: none; }
   .columns { height: 100%; display: flex; gap: 0.65rem; width: max-content; }
   .submission-column {
     width: var(--column-width);
@@ -223,7 +224,94 @@
   .grade-note-content .note-card-body > :first-child { margin-top: 0; }
   .grade-note-content .note-card-body > :last-child { margin-bottom: 0; }
   .grade-note button { white-space: nowrap; }
+  .grade-note-actions { display: grid; gap: 0.35rem; }
+  .grade-note-anchor { font-size: 0.82rem; }
+  .grade-open-context { margin-right: auto; }
   .dialog-actions { display: flex; justify-content: flex-end; gap: 0.55rem; margin-top: 1rem; }
+  .table-view {
+    height: 100%;
+    overflow: auto;
+    padding: 3.5rem 1rem 1rem;
+  }
+  .grade-matrix {
+    width: max-content;
+    min-width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 0.7rem;
+    overflow: hidden;
+    box-shadow: 0 4px 18px rgba(33, 43, 54, 0.08);
+  }
+  .grade-matrix th, .grade-matrix td { border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+  .grade-matrix tr:last-child th, .grade-matrix tr:last-child td { border-bottom: 0; }
+  .grade-matrix th:last-child, .grade-matrix td:last-child { border-right: 0; }
+  .grade-matrix thead th {
+    position: sticky;
+    top: 0;
+    z-index: 3;
+    max-width: 15rem;
+    padding: 0.7rem;
+    background: #f4f7fa;
+    text-align: left;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .grade-matrix .task-heading {
+    position: sticky;
+    left: 0;
+    z-index: 2;
+    width: 14rem;
+    min-width: 14rem;
+    padding: 0.7rem;
+    background: #f8fafc;
+    text-align: left;
+  }
+  .grade-matrix thead .task-heading { z-index: 4; background: #e9eef3; }
+  .grade-matrix td { padding: 0; background: #fff; }
+  .matrix-cell {
+    width: 100%;
+    min-width: 9.5rem;
+    min-height: 5.3rem;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.7rem;
+    border: 0;
+    border-radius: 0;
+    text-align: left;
+  }
+  .matrix-cell:hover:not(:disabled) { border: 0; filter: brightness(0.98); }
+  .matrix-cell.is-ungraded { background: #fff; box-shadow: none; }
+  .matrix-cell.is-graded { background: var(--success-soft); box-shadow: inset 5px 0 var(--success); }
+  .matrix-cell.is-automatic { background: #e9ecef; box-shadow: inset 5px 0 #78818a; }
+  .matrix-cell.is-loading { background: #f4f6f8; color: var(--muted); box-shadow: inset 5px 0 #aab3bc; }
+  .matrix-cell-grade { font-weight: 750; }
+  .matrix-cell-notes { color: var(--muted); font-size: 0.86rem; }
+  .matrix-summaries {
+    display: grid;
+    align-items: start;
+    min-width: 100%;
+    margin-top: 0.55rem;
+  }
+  .matrix-summary-spacer { min-width: 14rem; }
+  .matrix-summary {
+    min-width: 9.5rem;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.35rem 0.7rem 0.7rem;
+  }
+  .matrix-summary.is-complete .matrix-summary-mark { color: var(--success); }
+  .matrix-summary.is-incomplete .matrix-summary-mark { color: #8a6100; }
+  .matrix-summary.is-loading { color: var(--muted); }
+  .matrix-summary-mark, .matrix-summary-status { font-size: 1.05rem; line-height: 1.25; }
+  .matrix-summary-mark { font-weight: 800; }
+  .matrix-summary-status { color: var(--muted); }
   .toast {
     position: fixed;
     left: 50%;
@@ -311,6 +399,9 @@
       </div>
       <div class="loader-actions">
         <button type="button" class="primary" id="open-selected">Open selected notebooks</button>
+        <button type="button" id="download-settings">Download settings</button>
+        <button type="button" id="upload-settings">Upload settings</button>
+        <input type="file" id="settings-file" accept="application/json,.json" hidden>
       </div>
       <div class="status" id="load-status">Choose one base notebook and one or more student submissions.</div>
     </div>
@@ -319,12 +410,16 @@
   <main class="app" id="app" hidden>
     <div class="top-actions" aria-label="File actions">
       <div class="top-actions-panel">
+        <button type="button" id="toggle-table-view" aria-pressed="false">Table view</button>
         <button type="button" id="export-grades">Export grades</button>
         <button type="button" id="change-files">Change files</button>
       </div>
     </div>
     <div class="columns-viewport" id="columns-viewport">
       <div class="columns" id="columns"></div>
+    </div>
+    <div class="table-view" id="table-view" hidden>
+      <table class="grade-matrix" id="grade-matrix"></table>
     </div>
   </main>
 
@@ -342,7 +437,7 @@
         This task has no differences and is always graded automatically with 0 points.
       </div>
       <section class="grade-notes" aria-labelledby="grade-notes-title">
-        <h3 id="grade-notes-title">Notes for this task</h3>
+        <h3 id="grade-notes-title">Notes in this task window</h3>
         <div id="grade-notes-list" class="grade-notes-list"></div>
       </section>
       <label>After saving
@@ -353,10 +448,25 @@
         </select>
       </label>
       <div class="dialog-actions">
+        <button type="button" class="grade-open-context" id="grade-open-context">Open task context</button>
         <button type="button" id="grade-cancel">Cancel</button>
         <button type="submit" class="primary" id="grade-submit">Save grade</button>
       </div>
     </form>
+  </dialog>
+  <dialog id="matrix-cell-dialog">
+    <div class="grade-form">
+      <h2>Task details</h2>
+      <div class="grade-context" id="matrix-cell-context"></div>
+      <section class="grade-notes" aria-labelledby="matrix-cell-notes-title">
+        <h3 id="matrix-cell-notes-title">Notes in this task window</h3>
+        <div id="matrix-cell-notes-list" class="grade-notes-list"></div>
+      </section>
+      <div class="dialog-actions">
+        <button type="button" class="grade-open-context" id="matrix-open-context">Open task context</button>
+        <button type="button" id="matrix-cell-close">Close</button>
+      </div>
+    </div>
   </dialog>
   <dialog id="notebook-grade-dialog">
     <form class="grade-form" id="notebook-grade-form" method="dialog">
@@ -374,6 +484,19 @@
       </div>
     </form>
   </dialog>
+  <input type="file" id="context-notebook-file" accept=".ipynb,application/json,application/x-ipynb+json" hidden>
+  <dialog id="context-notebook-dialog">
+    <div class="grade-form">
+      <h2>Replace notebook</h2>
+      <div class="grade-context" id="context-notebook-name"></div>
+      <div class="grade-auto-message" id="context-notebook-warning" hidden></div>
+      <div class="dialog-actions">
+        <button type="button" data-context-notebook-choice="cancel">Cancel</button>
+        <button type="button" data-context-notebook-choice="base">Replace base (left)</button>
+        <button type="button" class="primary" data-context-notebook-choice="new">Replace new (right)</button>
+      </div>
+    </div>
+  </dialog>
   <div class="navigation-status" id="navigation-status" role="status" aria-live="polite" hidden>
     <span class="navigation-status-dot" aria-hidden="true"></span>
     <span class="navigation-status-text" id="navigation-status-text"></span>
@@ -381,18 +504,20 @@
   <div class="toast" id="toast" hidden></div>
 
   <script src="./html-sanitize.js?v=jupyter-md-1"></script>
-  <script src="./notebook-styles.js?v=standalone-diff-regex-css-1"></script>
-  <script src="./notebook-viewer.js?v=diff-selection-right-3"></script>
+  <script src="./notebook-styles.js?v=structural-latex-css-1"></script>
+  <script src="./notebook-viewer.js?v=note-anchor-settings-1"></script>
   <script src="./notebook-diff-mode.js?v=standalone-diff-regex-1"></script>
   <script src="./marked.umd.js?v=marked-17.0.6"></script>
   <script src="./marked-bundle.js?v=marked-17.0.6"></script>
   <script src="./jsdiff.min.js?v=jsdiff-9.0.0"></script>
   <script src="./jupyter-remove-math.js?v=jupyter-removemath-1"></script>
-  <script src="./ipynb-to-html.js?v=standalone-diff-regex-1"></script>
+  <script src="./latex-diff.js?v=structural-latex-3"></script>
+  <script src="./katex/embedded-assets.js?v=inline-srcdoc-1"></script>
+  <script src="./ipynb-to-html.js?v=note-anchor-settings-1"></script>
   <script src="./notebook-diff.js?v=standalone-diff-regex-1"></script>
   <script src="./multi-notebook-tasks.js?v=multi-grader-4"></script>
   <script src="./multi-notebook-core.js?v=measured-output-4"></script>
   <script src="./multi-notebook-cache.js?v=decoded-neighbors-6"></script>
-  <script src="./multi-notebook-grader.js?v=column-notebook-grade-3"></script>
+  <script src="./multi-notebook-grader.js?v=note-anchor-settings-1"></script>
 </body>
 </html>

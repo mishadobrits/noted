@@ -149,7 +149,8 @@
     background: #fff;
   }
   dialog.regex-dialog,
-  dialog.settings-dialog {
+  dialog.settings-dialog,
+  dialog.notebook-upload-dialog {
     border: 1px solid var(--line);
     border-radius: 0.4rem;
     padding: 1rem 1.15rem;
@@ -158,13 +159,44 @@
     box-shadow: 0 12px 42px rgba(0, 0, 0, 0.24);
   }
   dialog.regex-dialog { width: min(38rem, calc(100vw - 2rem)); }
-  dialog.settings-dialog { width: min(26rem, calc(100vw - 2rem)); }
+  dialog.settings-dialog,
+  dialog.notebook-upload-dialog { width: min(31rem, calc(100vw - 2rem)); }
+  dialog.settings-dialog { max-height: calc(100vh - 2rem); overflow: auto; }
+  dialog.notebook-upload-dialog {
+    position: fixed;
+    inset: 0;
+    margin: auto;
+  }
   dialog.regex-dialog::backdrop,
-  dialog.settings-dialog::backdrop { background: rgba(0, 0, 0, 0.38); }
+  dialog.settings-dialog::backdrop,
+  dialog.notebook-upload-dialog::backdrop { background: rgba(0, 0, 0, 0.38); }
   .regex-dialog h2,
-  .settings-dialog h2 { margin: 0 0 0.8rem; font-size: 1.15rem; }
+  .settings-dialog h2,
+  .notebook-upload-dialog h2 { margin: 0 0 0.8rem; font-size: 1.15rem; }
   .regex-dialog .row,
-  .settings-dialog .row { justify-content: flex-end; }
+  .settings-dialog .row,
+  .notebook-upload-dialog .row { justify-content: flex-end; flex-wrap: wrap; }
+  .notebook-upload-dialog .dialog-close {
+    position: absolute;
+    top: 0.55rem;
+    right: 0.65rem;
+    width: 2rem;
+    height: 2rem;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font-size: 1.45rem;
+    line-height: 1;
+  }
+  .notebook-upload-dialog .dialog-close:hover { background: rgba(0, 0, 0, 0.06); color: var(--ink); }
+  .notebook-upload-dialog .notebook-upload-pair {
+    display: inline-flex;
+    flex-wrap: nowrap;
+    gap: 0.65rem;
+  }
+  .notebook-upload-dialog p { color: var(--muted); }
+  .notebook-upload-dialog .upload-warning { padding: 0.55rem 0.65rem; border-left: 3px solid #b7791f; background: #fff8e6; color: #6b4b12; }
   .setting-row {
     display: flex;
     align-items: center;
@@ -176,6 +208,22 @@
     font-weight: 600;
   }
   .setting-row + .setting-row { margin-top: 0.75rem; }
+  .download-defaults-editor {
+    display: grid;
+    gap: 0.5rem;
+    margin-top: 1rem;
+    padding: 0.75rem;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: #f8faf9;
+  }
+  .download-defaults-editor .download-defaults-editor {
+    margin-top: 0.35rem;
+    padding-left: 0.8rem;
+    border-left-width: 3px;
+  }
+  .download-defaults-editor select { min-width: 12rem; }
+  .settings-help { margin: -0.25rem 0 0.9rem; color: var(--muted); font-size: 0.84rem; }
   .setting-number {
     display: inline-flex;
     align-items: center;
@@ -296,21 +344,13 @@
   }
   .panel-controls {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
     gap: 0.75rem 1rem;
     margin-bottom: 1rem;
   }
-  .notes-control { justify-self: start; }
-  .view-control { justify-self: center; }
+  .view-control { justify-self: start; }
   .settings-control { justify-self: end; }
-  @media (max-width: 720px) {
-    .panel-controls { grid-template-columns: minmax(0, 1fr) auto; }
-    .view-control {
-      grid-column: 1 / -1;
-      grid-row: 2;
-    }
-  }
   .control {
     display: flex;
     align-items: center;
@@ -358,13 +398,6 @@
   <div class="shell">
     <div class="panel mode-same">
       <div class="panel-controls">
-        <div class="control notes-control">
-          <span class="control-label" id="notes-control-label">Noting</span>
-          <div class="segment" role="group" aria-labelledby="notes-control-label">
-            <button type="button" id="notes-allow" aria-pressed="true" title="The opened page can add and edit notes">Allow</button>
-            <button type="button" id="notes-disallow" aria-pressed="false" title="The opened page can show notes, but not add or edit them">Disallow</button>
-          </div>
-        </div>
         <div class="control view-control">
           <span class="control-label" id="view-control-label">View</span>
           <div class="segment" role="group" aria-labelledby="view-control-label">
@@ -453,9 +486,24 @@
     </div>
   </dialog>
   <dialog class="settings-dialog" id="settings-dialog" aria-labelledby="settings-dialog-title">
-    <h2 id="settings-dialog-title">Settings</h2>
+    <h2 id="settings-dialog-title">HTML export settings</h2>
+    <p class="settings-help">Saved automatically and used when compiling future HTML downloads.</p>
     <div class="setting-row">
-      <label for="hide-tall-outputs">Hide tall outputs</label>
+      <label for="allow-notes">Allow editing notes</label>
+      <span class="switch">
+        <input type="checkbox" id="allow-notes" role="switch" checked>
+        <span class="switch-track"></span>
+      </span>
+    </div>
+    <div class="setting-row">
+      <label for="allow-note-anchors">Allow anchors on notes</label>
+      <span class="switch">
+        <input type="checkbox" id="allow-note-anchors" role="switch" checked>
+        <span class="switch-track"></span>
+      </span>
+    </div>
+    <div class="setting-row">
+      <label for="hide-tall-outputs">Hide tall outputs initially</label>
       <span class="switch">
         <input type="checkbox" id="hide-tall-outputs" role="switch" checked>
         <span class="switch-track"></span>
@@ -469,9 +517,16 @@
       </span>
     </div>
     <div class="setting-row">
-      <label for="auto-color-notes">Auto-color notes</label>
+      <label for="auto-color-notes">Automatically color new notes</label>
       <span class="switch">
         <input type="checkbox" id="auto-color-notes" role="switch">
+        <span class="switch-track"></span>
+      </span>
+    </div>
+    <div class="setting-row">
+      <label for="show-note-copy-buttons">Show copy buttons on notes</label>
+      <span class="switch">
+        <input type="checkbox" id="show-note-copy-buttons" role="switch" checked>
         <span class="switch-track"></span>
       </span>
     </div>
@@ -483,25 +538,48 @@
       </span>
     </div>
     <div class="setting-row">
-      <label for="connector-thickness">Connector / range-line thickness</label>
+      <label for="connector-thickness">Connector and range-line thickness</label>
       <span class="setting-number">
         <input type="number" id="connector-thickness" min="0.0625" max="0.5" step="0.015625" value="0.140625" inputmode="decimal">
         <span>rem</span>
       </span>
     </div>
+    <div id="default-download-settings-editor" class="download-defaults-editor"></div>
     <div class="row">
-      <button type="button" class="primary" id="btn-settings-close">Close</button>
+      <button type="button" id="btn-settings-download">Download settings</button>
+      <button type="button" id="btn-settings-upload">Upload settings</button>
+      <button type="button" id="btn-settings-reset">Reset defaults</button>
+      <button type="button" class="primary" id="btn-settings-close">Set</button>
+    </div>
+  </dialog>
+  <input type="file" id="settings-file" accept="application/json,.json" hidden>
+  <input type="file" id="context-notebook-file" accept=".ipynb,application/json,application/x-ipynb+json" hidden>
+  <dialog class="notebook-upload-dialog" id="notebook-upload-dialog" aria-labelledby="notebook-upload-dialog-title">
+    <button type="button" class="dialog-close" data-upload-choice="cancel" aria-label="Close" title="Close (Esc)">×</button>
+    <h2 id="notebook-upload-dialog-title">Open notebook</h2>
+    <p id="notebook-upload-file"></p>
+    <p class="upload-warning" id="notebook-upload-warning" hidden></p>
+    <div class="row" id="notebook-upload-actions">
+      <button type="button" data-upload-choice="replace-current">Replace</button>
+      <span class="notebook-upload-pair">
+        <button type="button" data-upload-choice="use-base">Add base</button>
+        <button type="button" data-upload-choice="use-new">Add new</button>
+      </span>
+      <button type="button" data-upload-choice="replace-base">Replace base (left)</button>
+      <button type="button" data-upload-choice="replace-new">Replace new (right)</button>
     </div>
   </dialog>
   <script src="./html-sanitize.js?v=jupyter-md-1"></script>
-  <script src="./notebook-styles.js?v=standalone-diff-regex-css-1"></script>
-  <script src="./notebook-viewer.js?v=standalone-diff-regex-1"></script>
+  <script src="./notebook-styles.js?v=structural-latex-css-1"></script>
+  <script src="./notebook-viewer.js?v=note-anchor-add-1"></script>
   <script src="./notebook-diff-mode.js?v=standalone-diff-regex-1"></script>
   <script src="./marked.umd.js?v=marked-17.0.6"></script>
   <script src="./marked-bundle.js?v=marked-17.0.6"></script>
   <script src="./jsdiff.min.js?v=jsdiff-9.0.0"></script>
   <script src="./jupyter-remove-math.js?v=jupyter-removemath-1"></script>
-  <script src="./ipynb-to-html.js?v=standalone-diff-regex-1"></script>
+  <script src="./latex-diff.js?v=structural-latex-3"></script>
+  <script src="./katex/embedded-assets.js?v=inline-srcdoc-1"></script>
+  <script src="./ipynb-to-html.js?v=note-anchor-settings-1"></script>
   <script src="./notebook-diff.js?v=standalone-diff-regex-1"></script>
   <script>
 (function () {
@@ -533,15 +611,27 @@
   var dropSame = document.getElementById("drop-same");
   var sameInput = document.getElementById("file-same");
   var sameLabel = document.getElementById("same-label");
+  var contextNotebookInput = document.getElementById("context-notebook-file");
+  var notebookUploadDialog = document.getElementById("notebook-upload-dialog");
+  var notebookUploadFile = document.getElementById("notebook-upload-file");
+  var notebookUploadWarning = document.getElementById("notebook-upload-warning");
+  var notebookUploadActions = document.getElementById("notebook-upload-actions");
   var panel = document.querySelector(".panel");
   var query = new URLSearchParams(window.location.search);
+  var SETTINGS_STORAGE_KEY = "noted::viewer-settings::v1";
+  var storedSettings = {};
+  try {
+    storedSettings = JSON.parse(localStorage.getItem(SETTINGS_STORAGE_KEY) || "{}") || {};
+  } catch (settingsError) { storedSettings = {}; }
   var diffValue = query.get("diff");
   var pairMode = diffValue === "pair";
   var sameMode = !query.has("diff");
-  var readonlyNotes = query.has("readonly-notes");
-  var hideTallOutputs = query.get("hide-tall") !== "0";
-  var noteFocusHighlighting = query.get("note-focus") === "1";
-  var autoColorNotes = query.get("auto-color") === "1";
+  var readonlyNotes = query.has("readonly-notes") ? true : storedSettings.readonlyNotes === true;
+  var allowNoteAnchors = query.has("note-anchors") ? query.get("note-anchors") !== "0" : storedSettings.allowNoteAnchors !== false;
+  var hideTallOutputs = query.has("hide-tall") ? query.get("hide-tall") !== "0" : storedSettings.hideTallOutputs !== false;
+  var noteFocusHighlighting = query.has("note-focus") ? query.get("note-focus") === "1" : storedSettings.noteFocusHighlighting === true;
+  var autoColorNotes = query.has("auto-color") ? query.get("auto-color") === "1" : storedSettings.autoColorNotes === true;
+  var showNoteCopyButtons = query.has("note-copy") ? query.get("note-copy") !== "0" : storedSettings.showNoteCopyButtons !== false;
   function normalizeNotesHorizontalGap(value) {
     if (value == null || value === "") return 5.125;
     var parsed = Number(value);
@@ -554,8 +644,67 @@
     if (!Number.isFinite(parsed)) return 0.140625;
     return Math.max(0.0625, Math.min(0.5, Math.round(parsed * 64) / 64));
   }
-  var notesHorizontalGap = normalizeNotesHorizontalGap(query.get("note-gap"));
-  var noteConnectorThickness = normalizeNoteConnectorThickness(query.get("connector-thickness"));
+  var notesHorizontalGap = normalizeNotesHorizontalGap(query.has("note-gap") ? query.get("note-gap") : storedSettings.notesHorizontalGap);
+  var noteConnectorThickness = normalizeNoteConnectorThickness(query.has("connector-thickness") ? query.get("connector-thickness") : storedSettings.noteConnectorThickness);
+  var defaultDownloadSettings = "same";
+
+  function currentViewerDownloadSettings(nested) {
+    return {
+      hideTallOutputs: hideTallOutputs,
+      allowNotes: !readonlyNotes,
+      allowNoteAnchors: allowNoteAnchors,
+      noteFocusHighlighting: noteFocusHighlighting,
+      autoColorNotes: autoColorNotes,
+      showNoteCopyButtons: showNoteCopyButtons,
+      notesHorizontalGap: notesHorizontalGap,
+      noteConnectorThickness: noteConnectorThickness,
+      defaultDownloadSettings: nested == null ? defaultDownloadSettings : nested
+    };
+  }
+
+  function normalizeViewerDownloadSettings(parsed, defaults, path, seen) {
+    defaults = defaults || currentViewerDownloadSettings("same");
+    path = path || "defaultDownloadSettings";
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(path + " must be an object");
+    }
+    seen = seen || [];
+    if (seen.indexOf(parsed) >= 0) throw new Error(path + " must not contain a cycle");
+    var nextSeen = seen.concat([parsed]);
+    function has(key) { return Object.prototype.hasOwnProperty.call(parsed, key); }
+    var result = {
+      hideTallOutputs: has("hideTallOutputs") ? parsed.hideTallOutputs !== false : defaults.hideTallOutputs,
+      allowNotes: has("allowNotes") ? parsed.allowNotes !== false : defaults.allowNotes,
+      allowNoteAnchors: has("allowNoteAnchors") ? parsed.allowNoteAnchors !== false : defaults.allowNoteAnchors,
+      noteFocusHighlighting: has("noteFocusHighlighting") ? parsed.noteFocusHighlighting === true : defaults.noteFocusHighlighting,
+      autoColorNotes: has("autoColorNotes") ? parsed.autoColorNotes === true : defaults.autoColorNotes,
+      showNoteCopyButtons: has("showNoteCopyButtons") ? parsed.showNoteCopyButtons !== false : defaults.showNoteCopyButtons,
+      notesHorizontalGap: has("notesHorizontalGap") ? normalizeNotesHorizontalGap(parsed.notesHorizontalGap) : defaults.notesHorizontalGap,
+      noteConnectorThickness: has("noteConnectorThickness") ? normalizeNoteConnectorThickness(parsed.noteConnectorThickness) : defaults.noteConnectorThickness
+    };
+    var nested = has("defaultDownloadSettings") ? parsed.defaultDownloadSettings : "same";
+    if (nested == null || nested === "same") result.defaultDownloadSettings = "same";
+    else if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+      result.defaultDownloadSettings = normalizeViewerDownloadSettings(
+        nested,
+        result,
+        path + ".defaultDownloadSettings",
+        nextSeen
+      );
+    } else throw new Error(path + '.defaultDownloadSettings must be "same" or an object');
+    return result;
+  }
+
+  try {
+    if (storedSettings.defaultDownloadSettings != null && storedSettings.defaultDownloadSettings !== "same") {
+      defaultDownloadSettings = normalizeViewerDownloadSettings(
+        storedSettings.defaultDownloadSettings,
+        currentViewerDownloadSettings("same")
+      );
+    }
+  } catch (defaultSettingsError) {
+    defaultDownloadSettings = "same";
+  }
 
   var baseNb = null;
   var headNb = null;
@@ -570,8 +719,26 @@
   var renderedHeadNotebook = null;
   var activeDiffBuild = null;
   var diffBuildGeneration = 0;
+  var pendingPreviewPosition = null;
   var appliedIgnorePatterns = ignoreDeletions.value;
   var appliedIgnoreAdditionPatterns = ignoreAdditions.value;
+  var pendingContextNotebook = null;
+
+  function rememberSettings() {
+    try {
+      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify({
+        readonlyNotes: readonlyNotes,
+        allowNoteAnchors: allowNoteAnchors,
+        hideTallOutputs: hideTallOutputs,
+        noteFocusHighlighting: noteFocusHighlighting,
+        autoColorNotes: autoColorNotes,
+        showNoteCopyButtons: showNoteCopyButtons,
+        notesHorizontalGap: notesHorizontalGap,
+        noteConnectorThickness: noteConnectorThickness,
+        defaultDownloadSettings: defaultDownloadSettings
+      }));
+    } catch (settingsError) {}
+  }
 
   function setStatus(message, isError) {
     if (!statusEl) return;
@@ -580,13 +747,16 @@
   }
 
   function syncUrl() {
+    rememberSettings();
     var parts = [];
     if (pairMode) parts.push("diff=pair");
     else if (!sameMode) parts.push("diff");
     if (readonlyNotes) parts.push("readonly-notes");
+    if (!allowNoteAnchors) parts.push("note-anchors=0");
     if (!hideTallOutputs) parts.push("hide-tall=0");
     if (noteFocusHighlighting) parts.push("note-focus=1");
     if (autoColorNotes) parts.push("auto-color=1");
+    if (!showNoteCopyButtons) parts.push("note-copy=0");
     if (notesHorizontalGap !== 5.125) parts.push("note-gap=" + encodeURIComponent(String(notesHorizontalGap)));
     if (noteConnectorThickness !== 0.140625) parts.push("connector-thickness=" + encodeURIComponent(String(noteConnectorThickness)));
     var next = window.location.pathname +
@@ -596,9 +766,8 @@
     if (next !== current) history.replaceState(null, "", next);
   }
 
-  function setNotesButtons() {
-    document.getElementById("notes-allow").setAttribute("aria-pressed", readonlyNotes ? "false" : "true");
-    document.getElementById("notes-disallow").setAttribute("aria-pressed", readonlyNotes ? "true" : "false");
+  function setAllowNotesInput() {
+    document.getElementById("allow-notes").checked = !readonlyNotes;
   }
 
   function setViewButtons() {
@@ -625,7 +794,7 @@
       dropSame.hidden = true;
       btnOpen.textContent = "Open diff";
     }
-    setNotesButtons();
+    setAllowNotesInput();
     setViewButtons();
     syncUrl();
   }
@@ -695,7 +864,7 @@
   function selectNotes(locked) {
     if (readonlyNotes === locked) return;
     readonlyNotes = locked;
-    setNotesButtons();
+    setAllowNotesInput();
     syncUrl();
     invalidateDiffBuild();
     if (baseNb && headNb) updateActions();
@@ -763,7 +932,7 @@
     }
     var worker;
     try {
-      worker = new Worker("./notebook-diff-worker.js?v=formula-connector-1");
+      worker = new Worker("./notebook-diff-worker.js?v=note-anchor-settings-1");
     } catch (error) {
       buildDiffOnPage();
       return;
@@ -797,11 +966,15 @@
       ignoreDeletionPatterns: diffPatternList(ignoreDeletions),
       ignoreAdditionPatterns: diffPatternList(ignoreAdditions),
       readonlyNotes: readonlyNotes,
+      allowNoteAnchors: allowNoteAnchors,
       hideTallOutputs: hideTallOutputs,
+      compactHtml: true,
       notesHorizontalGap: notesHorizontalGap,
       noteConnectorThickness: noteConnectorThickness,
       noteFocusHighlighting: noteFocusHighlighting,
       autoColorNotes: autoColorNotes,
+      showNoteCopyButtons: showNoteCopyButtons,
+      defaultDownloadSettings: defaultDownloadSettings,
     });
   }
 
@@ -821,13 +994,58 @@
     }
   }
 
+  function capturePreviewPosition() {
+    var frameRect = diffFrame.getBoundingClientRect();
+    var position = {
+      pageX: window.pageXOffset || 0,
+      frameTop: frameRect.top,
+      frameX: 0,
+      frameY: 0
+    };
+    try {
+      position.frameX = diffFrame.contentWindow.pageXOffset || 0;
+      position.frameY = diffFrame.contentWindow.pageYOffset || 0;
+    } catch (error) {}
+    return position;
+  }
+
+  function rememberPreviewPosition() {
+    if (!diffWorkspace.hidden) pendingPreviewPosition = capturePreviewPosition();
+  }
+
+  function restorePreviewPosition(position) {
+    if (!position) return;
+    function restore() {
+      var frameTop = diffFrame.getBoundingClientRect().top;
+      window.scrollTo(position.pageX, (window.pageYOffset || 0) + frameTop - position.frameTop);
+      try { diffFrame.contentWindow.scrollTo(position.frameX, position.frameY); } catch (error) {}
+    }
+    restore();
+    window.requestAnimationFrame(restore);
+    try {
+      var frameState = diffFrame.contentWindow && diffFrame.contentWindow.__IPYNB_TO_HTML__;
+      if (frameState && frameState.lifecycle && frameState.lifecycle.initialViewReady) {
+        Promise.resolve(frameState.lifecycle.initialViewReady).then(restore, function () {});
+      }
+    } catch (error) {}
+  }
+
   function showDiff(html, shouldScroll) {
     if (!html) return;
+    var position = pendingPreviewPosition;
+    pendingPreviewPosition = null;
+    if (position) {
+      diffFrame.addEventListener("load", function restoreAfterNotebookLoad() {
+        restorePreviewPosition(position);
+      }, { once: true });
+    }
     diffFrame.srcdoc = html;
     renderedHeadNotebook = headNb;
     diffWorkspace.hidden = false;
-    if (shouldScroll) {
-      diffWorkspace.scrollIntoView({ behavior: "smooth", block: "start" });
+    if (!position && shouldScroll) {
+      window.requestAnimationFrame(function () {
+        diffWorkspace.scrollIntoView({ block: "start" });
+      });
     }
   }
 
@@ -850,6 +1068,7 @@
           headName = file.name;
           headLabel.textContent = file.name;
         }
+        rememberPreviewPosition();
         invalidateDiffBuild();
         setStatus("");
         updateActions();
@@ -939,7 +1158,8 @@
     if (!force && lastHtml) return lastHtml;
     try {
       var notes = pendingNotes != null ? pendingNotes : [];
-      if (!sameMode && pendingNotesSourceNotebook) {
+      if (pendingNotesSourceNotebook && pendingNotesSourceNotebook !== headNb &&
+          window.NotebookDiff && typeof NotebookDiff.remapNotesBetweenNotebooks === "function") {
         notes = NotebookDiff.remapNotesBetweenNotebooks(
           notes,
           pendingNotesSourceNotebook,
@@ -959,11 +1179,15 @@
           noteStorageKey: headName || "notebook.ipynb",
           notes: notes,
           allowNotes: !readonlyNotes,
+          allowNoteAnchors: allowNoteAnchors,
           hideTallOutputs: hideTallOutputs,
+          compactHtml: true,
           notesHorizontalGap: notesHorizontalGap,
           noteConnectorThickness: noteConnectorThickness,
           noteFocusHighlighting: noteFocusHighlighting,
-          autoColorNotes: autoColorNotes
+          autoColorNotes: autoColorNotes,
+          showNoteCopyButtons: showNoteCopyButtons,
+          defaultDownloadSettings: defaultDownloadSettings
         });
         lastName = headStem + ".html";
       } else {
@@ -991,16 +1215,22 @@
         lastHtml = IpynbToHtml.convertNotebookToHtml(merged.notebook, {
           title: baseStem + " → " + headStem,
           sourceName: (baseName || "base.ipynb") + " → " + (headName || "head.ipynb"),
+          baseNotebook: baseNb,
+          baseSourceName: baseName || "base.ipynb",
           exportNotebook: headNb,
           exportSourceName: headName || "head.ipynb",
           noteStorageKey: headName || "head.ipynb",
           notes: notes,
           allowNotes: !readonlyNotes,
+          allowNoteAnchors: allowNoteAnchors,
           hideTallOutputs: hideTallOutputs,
+          compactHtml: true,
           notesHorizontalGap: notesHorizontalGap,
           noteConnectorThickness: noteConnectorThickness,
           noteFocusHighlighting: noteFocusHighlighting,
           autoColorNotes: autoColorNotes,
+          showNoteCopyButtons: showNoteCopyButtons,
+          defaultDownloadSettings: defaultDownloadSettings,
           diffInitialMode: "filtered",
           diffIgnoreDeletionPatterns: ignoreDeletionPatterns,
           diffIgnoreAdditionPatterns: ignoreAdditionPatterns
@@ -1076,6 +1306,7 @@
         headName = file.name;
         sameLabel.textContent = file.name;
         savedDiff = null;
+        rememberPreviewPosition();
         invalidateDiffBuild();
         setStatus("");
         updateActions();
@@ -1085,6 +1316,127 @@
     };
     reader.readAsText(file);
   }
+
+  function openContextNotebookPicker() {
+    contextNotebookInput.value = "";
+    contextNotebookInput.click();
+  }
+
+  function setNotebookUploadChoiceVisibility() {
+    notebookUploadActions.querySelectorAll("[data-upload-choice]").forEach(function (button) {
+      var choice = button.getAttribute("data-upload-choice");
+      if (choice === "cancel") { button.hidden = false; return; }
+      button.hidden = sameMode
+        ? !(choice === "replace-current" || choice === "use-base" || choice === "use-new")
+        : !(choice === "replace-base" || choice === "replace-new");
+    });
+  }
+
+  function showNotebookUploadDialog() {
+    pendingContextNotebook = { position: capturePreviewPosition() };
+    notebookUploadFile.textContent = sameMode
+      ? "Choose an action, then select a notebook."
+      : "Choose which side to replace, then select a notebook.";
+    var live = currentNotesForSwap();
+    var count = Array.isArray(live.notes) ? live.notes.length : 0;
+    notebookUploadWarning.hidden = !count;
+    notebookUploadWarning.textContent = count
+      ? count + (count === 1 ? " existing note will be kept" : " existing notes will be kept") +
+        " and remapped where possible. Anchors may not match after replacing the new notebook."
+      : "";
+    setNotebookUploadChoiceVisibility();
+    if (typeof notebookUploadDialog.showModal === "function") notebookUploadDialog.showModal();
+    else notebookUploadDialog.setAttribute("open", "");
+    var primary = notebookUploadActions.querySelector("button:not([hidden]).primary") ||
+      notebookUploadActions.querySelector("button:not([hidden])");
+    if (primary) primary.focus();
+  }
+
+  function applyContextNotebookChoice(choice) {
+    if (!pendingContextNotebook || choice === "cancel") {
+      pendingContextNotebook = null;
+      if (notebookUploadDialog.open) notebookUploadDialog.close();
+      return;
+    }
+    var selected = pendingContextNotebook;
+    if (!selected.notebook || !selected.file) {
+      selected.choice = choice;
+      if (notebookUploadDialog.open) notebookUploadDialog.close();
+      openContextNotebookPicker();
+      return;
+    }
+    choice = selected.choice || choice;
+    var noteSnapshot = currentNotesForSwap();
+    var currentNotebook = headNb || baseNb;
+    var currentName = (headNb ? headName : baseName) || "notebook.ipynb";
+    if (sameMode) {
+      if (choice === "replace-current") {
+        baseNb = JSON.parse(JSON.stringify(selected.notebook));
+        headNb = JSON.parse(JSON.stringify(selected.notebook));
+        baseName = selected.file.name;
+        headName = selected.file.name;
+        sameLabel.textContent = selected.file.name;
+      } else if (choice === "use-base") {
+        baseNb = selected.notebook;
+        baseName = selected.file.name;
+        headNb = currentNotebook;
+        headName = currentName;
+        sameMode = false;
+        pairMode = false;
+      } else if (choice === "use-new") {
+        baseNb = currentNotebook;
+        baseName = currentName;
+        headNb = selected.notebook;
+        headName = selected.file.name;
+        sameMode = false;
+        pairMode = false;
+      }
+    } else if (choice === "replace-base") {
+      baseNb = selected.notebook;
+      baseName = selected.file.name;
+    } else if (choice === "replace-new") {
+      headNb = selected.notebook;
+      headName = selected.file.name;
+    }
+    pendingNotes = noteSnapshot.notes == null ? null : JSON.parse(JSON.stringify(noteSnapshot.notes));
+    pendingNotesSourceNotebook = noteSnapshot.sourceNotebook || currentNotebook;
+    pendingPreviewPosition = selected.position || capturePreviewPosition();
+    baseLabel.textContent = baseName;
+    headLabel.textContent = headName;
+    pairLabel.textContent = baseName + " → " + headName;
+    savedDiff = null;
+    pendingContextNotebook = null;
+    if (notebookUploadDialog.open) notebookUploadDialog.close();
+    invalidateDiffBuild();
+    applyChrome();
+    setStatus(sameMode ? "Replacing notebook…" : "Rebuilding diff…");
+    updateActions();
+  }
+
+  contextNotebookInput.addEventListener("change", function () {
+    var file = contextNotebookInput.files && contextNotebookInput.files[0];
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onerror = function () { setStatus("Could not read " + file.name + ".", true); };
+    reader.onload = function () {
+      try {
+        if (!pendingContextNotebook || !pendingContextNotebook.choice) return;
+        pendingContextNotebook.notebook = IpynbToHtml.loadNotebookJson(String(reader.result || ""));
+        pendingContextNotebook.file = file;
+        applyContextNotebookChoice(pendingContextNotebook.choice);
+      } catch (error) {
+        pendingContextNotebook = null;
+        setStatus("Could not open " + file.name + ": " + (error && error.message ? error.message : String(error)), true);
+      }
+    };
+    reader.readAsText(file);
+  });
+  notebookUploadDialog.addEventListener("click", function (event) {
+    var button = event.target.closest && event.target.closest("[data-upload-choice]");
+    if (button) applyContextNotebookChoice(button.getAttribute("data-upload-choice"));
+  });
+  notebookUploadDialog.addEventListener("cancel", function () { pendingContextNotebook = null; });
+  contextNotebookInput.addEventListener("cancel", function () { pendingContextNotebook = null; });
   function wireDropZone(zone, kind) {
     if (!zone) return;
     ["dragenter", "dragover"].forEach(function (evName) {
@@ -1238,9 +1590,25 @@
   }
   window.addEventListener("message", function (event) {
     if (event.source !== diffFrame.contentWindow) return;
-    if (!event.data || event.data.type !== "notebook-diff-open-regex") return;
-    openRegexDialog();
+    if (!event.data) return;
+    if (event.data.type === "notebook-diff-open-regex") openRegexDialog();
+    else if (event.data.type === "noted:file-action") handleNotedFileAction(event.data, event.source);
   });
+
+  function handleNotedFileAction(message, sourceWindow) {
+    if (sourceWindow && sourceWindow !== diffFrame.contentWindow) return false;
+    if (message.action === "upload-notebook") {
+      showNotebookUploadDialog();
+      return true;
+    }
+    if (message.action === "html-settings") {
+      openSettingsDialog("defaults");
+      return true;
+    }
+    return false;
+  }
+
+  window.NotedFileActions = { handle: handleNotedFileAction };
   btnRegexCancel.addEventListener("click", function () {
     ignoreDeletions.value = appliedIgnorePatterns;
     ignoreAdditions.value = appliedIgnoreAdditionPatterns;
@@ -1280,38 +1648,187 @@
       btnDownload.disabled = false;
     }
   });
+  btnDownload.addEventListener("contextmenu", function (event) {
+    event.preventDefault();
+    openSettingsDialog("defaults");
+  });
 
   btnOpen.addEventListener("click", function () {
     var html = lastHtml || (sameMode ? maybeConvert(false) : null);
     if (!html) return;
     showDiff(html, true);
   });
-  document.getElementById("notes-allow").addEventListener("click", function () {
-    selectNotes(false);
-  });
-  document.getElementById("notes-disallow").addEventListener("click", function () {
-    selectNotes(true);
+  document.getElementById("allow-notes").addEventListener("change", function () {
+    selectNotes(!this.checked);
   });
   document.getElementById("view-nodiff").addEventListener("click", selectNoDiff);
   document.getElementById("view-diff").addEventListener("click", selectDiff);
 
   var settingsDialog = document.getElementById("settings-dialog");
+  var settingsDialogTitle = document.getElementById("settings-dialog-title");
+  var settingsDialogHelp = settingsDialog.querySelector(".settings-help");
+  var allowNoteAnchorsInput = document.getElementById("allow-note-anchors");
   var hideTallOutputsInput = document.getElementById("hide-tall-outputs");
   var noteFocusHighlightingInput = document.getElementById("note-focus-highlighting");
   var autoColorNotesInput = document.getElementById("auto-color-notes");
+  var showNoteCopyButtonsInput = document.getElementById("show-note-copy-buttons");
   var noteColumnSpacingInput = document.getElementById("note-column-spacing");
   var connectorThicknessInput = document.getElementById("connector-thickness");
+  var defaultDownloadSettingsEditor = document.getElementById("default-download-settings-editor");
   var btnSettings = document.getElementById("btn-settings");
+  var btnSettingsDownload = document.getElementById("btn-settings-download");
+  var btnSettingsUpload = document.getElementById("btn-settings-upload");
+  var settingsFileInput = document.getElementById("settings-file");
+  var btnSettingsReset = document.getElementById("btn-settings-reset");
   var btnSettingsClose = document.getElementById("btn-settings-close");
+  var settingsDialogMode = "current";
+  var currentSettingsRows = [
+    "allow-notes", "allow-note-anchors", "hide-tall-outputs",
+    "note-focus-highlighting", "auto-color-notes", "show-note-copy-buttons",
+    "note-column-spacing", "connector-thickness"
+  ].map(function (id) {
+    return document.getElementById(id).closest(".setting-row");
+  });
   hideTallOutputsInput.checked = hideTallOutputs;
+  allowNoteAnchorsInput.checked = allowNoteAnchors;
   noteFocusHighlightingInput.checked = noteFocusHighlighting;
   autoColorNotesInput.checked = autoColorNotes;
+  showNoteCopyButtonsInput.checked = showNoteCopyButtons;
   noteColumnSpacingInput.value = String(notesHorizontalGap);
   connectorThicknessInput.value = String(noteConnectorThickness);
+  var downloadSettingsInputId = 0;
+  function downloadSettingRow(labelText, control) {
+    var row = document.createElement("div");
+    row.className = "setting-row";
+    var label = document.createElement("label");
+    var id = "download-setting-" + (++downloadSettingsInputId);
+    control.id = id;
+    label.setAttribute("for", id);
+    label.textContent = labelText;
+    row.appendChild(label);
+    row.appendChild(control);
+    return row;
+  }
+  function downloadSettingSwitch(key, label, settings, onChange) {
+    var wrap = document.createElement("span");
+    wrap.className = "switch";
+    var input = document.createElement("input");
+    input.type = "checkbox";
+    input.setAttribute("role", "switch");
+    input.checked = settings[key] !== false;
+    var track = document.createElement("span");
+    track.className = "switch-track";
+    wrap.appendChild(input);
+    wrap.appendChild(track);
+    input.addEventListener("change", function () {
+      settings[key] = input.checked;
+      onChange();
+    });
+    var row = downloadSettingRow(label, wrap);
+    row.querySelector("label").setAttribute("for", input.id = wrap.id + "-input");
+    return row;
+  }
+  function renderViewerDownloadSettingsEditor(container, settings, onChange) {
+    container.innerHTML = "";
+    container.appendChild(downloadSettingSwitch("hideTallOutputs", "Hide tall outputs initially", settings, onChange));
+    container.appendChild(downloadSettingSwitch("allowNotes", "Allow editing notes", settings, onChange));
+    container.appendChild(downloadSettingSwitch("allowNoteAnchors", "Allow anchors on notes", settings, onChange));
+    container.appendChild(downloadSettingSwitch("showNoteCopyButtons", "Show copy buttons on notes", settings, onChange));
+    container.appendChild(downloadSettingSwitch("noteFocusHighlighting", "Highlight notes on hover and click", settings, onChange));
+    container.appendChild(downloadSettingSwitch("autoColorNotes", "Automatically color new notes", settings, onChange));
+    function numberRow(key, label, min, max, step) {
+      var wrap = document.createElement("span");
+      wrap.className = "setting-number";
+      var input = document.createElement("input");
+      input.type = "number";
+      input.min = String(min);
+      input.max = String(max);
+      input.step = String(step);
+      input.value = String(settings[key]);
+      input.addEventListener("change", function () {
+        settings[key] = key === "notesHorizontalGap"
+          ? normalizeNotesHorizontalGap(input.value)
+          : normalizeNoteConnectorThickness(input.value);
+        input.value = String(settings[key]);
+        onChange();
+      });
+      var unit = document.createElement("span");
+      unit.textContent = "rem";
+      wrap.appendChild(input);
+      wrap.appendChild(unit);
+      var row = downloadSettingRow(label, wrap);
+      row.querySelector("label").setAttribute("for", input.id = wrap.id + "-input");
+      container.appendChild(row);
+    }
+    numberRow("notesHorizontalGap", "Note-column spacing", 0.5, 8, 0.125);
+    numberRow("noteConnectorThickness", "Connector and range-line thickness", 0.0625, 0.5, 0.015625);
+
+    var nested = document.createElement("div");
+    nested.className = "download-defaults-editor";
+    var title = document.createElement("strong");
+    title.textContent = "Defaults for downloads made from exported HTML";
+    nested.appendChild(title);
+    var select = document.createElement("select");
+    select.innerHTML = '<option value="same">Same as these settings</option><option value="custom">Custom</option>';
+    select.value = settings.defaultDownloadSettings === "same" ? "same" : "custom";
+    nested.appendChild(downloadSettingRow("Mode", select));
+    select.addEventListener("change", function () {
+      settings.defaultDownloadSettings = select.value === "same"
+        ? "same"
+        : normalizeViewerDownloadSettings({}, settings);
+      onChange();
+      renderViewerDownloadSettingsEditor(container, settings, onChange);
+    });
+    if (settings.defaultDownloadSettings !== "same") {
+      var child = document.createElement("div");
+      child.className = "download-defaults-editor";
+      nested.appendChild(child);
+      renderViewerDownloadSettingsEditor(child, settings.defaultDownloadSettings, onChange);
+    }
+    container.appendChild(nested);
+  }
+  function defaultDownloadSettingsChanged() {
+    rememberSettings();
+    invalidateDiffBuild();
+    if (baseNb && headNb) updateActions();
+  }
+  function renderDefaultDownloadSettingsEditor() {
+    defaultDownloadSettingsEditor.innerHTML = "";
+    var title = document.createElement("strong");
+    title.textContent = "Defaults for downloads made from exported HTML";
+    title.hidden = settingsDialogMode === "defaults";
+    defaultDownloadSettingsEditor.appendChild(title);
+    var select = document.createElement("select");
+    select.innerHTML = '<option value="same">Same as current HTML settings</option><option value="custom">Custom</option>';
+    select.value = defaultDownloadSettings === "same" ? "same" : "custom";
+    defaultDownloadSettingsEditor.appendChild(downloadSettingRow("Mode", select));
+    select.addEventListener("change", function () {
+      defaultDownloadSettings = select.value === "same"
+        ? "same"
+        : normalizeViewerDownloadSettings({}, currentViewerDownloadSettings("same"));
+      defaultDownloadSettingsChanged();
+      renderDefaultDownloadSettingsEditor();
+    });
+    if (defaultDownloadSettings !== "same") {
+      var child = document.createElement("div");
+      child.className = "download-defaults-editor";
+      defaultDownloadSettingsEditor.appendChild(child);
+      renderViewerDownloadSettingsEditor(child, defaultDownloadSettings, defaultDownloadSettingsChanged);
+    }
+  }
+  renderDefaultDownloadSettingsEditor();
   function applyHideTallOutputs() {
     var next = !!hideTallOutputsInput.checked;
     if (hideTallOutputs === next) return;
     hideTallOutputs = next;
+    syncUrl();
+    invalidateDiffBuild();
+    if (baseNb && headNb) updateActions();
+  }
+  function applyAllowNoteAnchors() {
+    var next = !!allowNoteAnchorsInput.checked;
+    if (allowNoteAnchors === next) return;
+    allowNoteAnchors = next;
     syncUrl();
     invalidateDiffBuild();
     if (baseNb && headNb) updateActions();
@@ -1328,6 +1845,14 @@
     var next = !!autoColorNotesInput.checked;
     if (autoColorNotes === next) return;
     autoColorNotes = next;
+    syncUrl();
+    invalidateDiffBuild();
+    if (baseNb && headNb) updateActions();
+  }
+  function applyShowNoteCopyButtons() {
+    var next = !!showNoteCopyButtonsInput.checked;
+    if (showNoteCopyButtons === next) return;
+    showNoteCopyButtons = next;
     syncUrl();
     invalidateDiffBuild();
     if (baseNb && headNb) updateActions();
@@ -1350,21 +1875,158 @@
     invalidateDiffBuild();
     if (baseNb && headNb) updateActions();
   }
-  btnSettings.addEventListener("click", function () {
+  function openSettingsDialog(mode) {
+    settingsDialogMode = mode === "defaults" ? "defaults" : "current";
+    settingsDialog.dataset.mode = settingsDialogMode;
+    currentSettingsRows.forEach(function (row) {
+      row.hidden = settingsDialogMode === "defaults";
+    });
+    settingsDialogTitle.textContent = settingsDialogMode === "defaults"
+      ? "Default download settings"
+      : "HTML export settings";
+    settingsDialogHelp.textContent = settingsDialogMode === "defaults"
+      ? "Used by downloaded HTML for its own future downloads."
+      : "Saved automatically and used when compiling future HTML downloads.";
+    btnSettingsReset.textContent = settingsDialogMode === "defaults"
+      ? "Reset default"
+      : "Reset defaults";
     hideTallOutputsInput.checked = hideTallOutputs;
+    allowNoteAnchorsInput.checked = allowNoteAnchors;
     noteFocusHighlightingInput.checked = noteFocusHighlighting;
     autoColorNotesInput.checked = autoColorNotes;
+    showNoteCopyButtonsInput.checked = showNoteCopyButtons;
     noteColumnSpacingInput.value = String(notesHorizontalGap);
     connectorThicknessInput.value = String(noteConnectorThickness);
-    if (typeof settingsDialog.showModal === "function") settingsDialog.showModal();
-    else settingsDialog.setAttribute("open", "");
-    hideTallOutputsInput.focus();
+    renderDefaultDownloadSettingsEditor();
+    if (!settingsDialog.open) {
+      if (typeof settingsDialog.showModal === "function") settingsDialog.showModal();
+      else settingsDialog.setAttribute("open", "");
+    }
+    var firstInput = settingsDialogMode === "defaults"
+      ? defaultDownloadSettingsEditor.querySelector("select, input")
+      : hideTallOutputsInput;
+    if (firstInput) firstInput.focus();
+  }
+  function downloadViewerSettings() {
+    var settings = settingsDialogMode === "defaults"
+      ? (defaultDownloadSettings === "same"
+        ? currentViewerDownloadSettings("same")
+        : defaultDownloadSettings)
+      : currentViewerDownloadSettings();
+    var blob = new Blob([JSON.stringify({
+      format: "noted-html-export-settings",
+      version: 1,
+      settings: settings
+    }, null, 2)], { type: "application/json" });
+    var url = URL.createObjectURL(blob);
+    var link = document.createElement("a");
+    link.href = url;
+    link.download = "html-export-settings.json";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 0);
+  }
+  function applyViewerSettingsFile(text, label, targetMode) {
+    var parsed = JSON.parse(String(text || ""));
+    var source = parsed && parsed.format === "noted-html-export-settings"
+      ? parsed.settings
+      : parsed;
+    var settingKeys = [
+      "compactHtml", "hideTallOutputs", "includeNotes", "allowNotes", "allowNoteAnchors",
+      "noteFocusHighlighting", "autoColorNotes", "showNoteCopyButtons",
+      "notesHorizontalGap", "noteConnectorThickness", "defaultDownloadSettings"
+    ];
+    if (!source || typeof source !== "object" || Array.isArray(source) ||
+        !settingKeys.some(function (key) {
+          return Object.prototype.hasOwnProperty.call(source, key);
+        })) {
+      throw new Error((label || "File") + " does not contain HTML export settings.");
+    }
+    var normalized = normalizeViewerDownloadSettings(
+      source,
+      currentViewerDownloadSettings("same"),
+      (label || "File") + ".settings"
+    );
+    if (targetMode === "defaults") {
+      defaultDownloadSettings = normalized;
+      defaultDownloadSettingsChanged();
+      openSettingsDialog("defaults");
+      return;
+    }
+    hideTallOutputs = normalized.hideTallOutputs;
+    readonlyNotes = !normalized.allowNotes;
+    allowNoteAnchors = normalized.allowNoteAnchors;
+    noteFocusHighlighting = normalized.noteFocusHighlighting;
+    autoColorNotes = normalized.autoColorNotes;
+    showNoteCopyButtons = normalized.showNoteCopyButtons;
+    notesHorizontalGap = normalized.notesHorizontalGap;
+    noteConnectorThickness = normalized.noteConnectorThickness;
+    defaultDownloadSettings = normalized.defaultDownloadSettings;
+    setAllowNotesInput();
+    syncUrl();
+    invalidateDiffBuild();
+    if (baseNb && headNb) updateActions();
+    openSettingsDialog("current");
+  }
+  btnSettings.addEventListener("click", function () {
+    openSettingsDialog("current");
   });
   hideTallOutputsInput.addEventListener("change", applyHideTallOutputs);
+  allowNoteAnchorsInput.addEventListener("change", applyAllowNoteAnchors);
   noteFocusHighlightingInput.addEventListener("change", applyNoteFocusHighlighting);
   autoColorNotesInput.addEventListener("change", applyAutoColorNotes);
+  showNoteCopyButtonsInput.addEventListener("change", applyShowNoteCopyButtons);
   noteColumnSpacingInput.addEventListener("change", applyNoteColumnSpacing);
   connectorThicknessInput.addEventListener("change", applyConnectorThickness);
+  btnSettingsDownload.addEventListener("click", downloadViewerSettings);
+  btnSettingsUpload.addEventListener("click", function () {
+    settingsFileInput.dataset.targetMode = settingsDialogMode;
+    settingsFileInput.value = "";
+    settingsFileInput.click();
+  });
+  settingsFileInput.addEventListener("change", function () {
+    var file = settingsFileInput.files && settingsFileInput.files[0];
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onerror = function () {
+      setStatus("Could not read HTML export settings.", true);
+    };
+    reader.onload = function () {
+      try {
+        applyViewerSettingsFile(
+          String(reader.result || ""),
+          file.name,
+          settingsFileInput.dataset.targetMode
+        );
+        setStatus("Loaded HTML export settings from " + file.name + ".");
+      } catch (error) {
+        setStatus("Could not load HTML export settings: " + (error && error.message ? error.message : error), true);
+      }
+    };
+    reader.readAsText(file);
+  });
+  btnSettingsReset.addEventListener("click", function () {
+    if (settingsDialogMode === "defaults") {
+      defaultDownloadSettings = "same";
+      defaultDownloadSettingsChanged();
+      openSettingsDialog("defaults");
+      return;
+    }
+    hideTallOutputs = true;
+    allowNoteAnchors = true;
+    noteFocusHighlighting = false;
+    autoColorNotes = false;
+    showNoteCopyButtons = true;
+    notesHorizontalGap = 5.125;
+    noteConnectorThickness = 0.140625;
+    defaultDownloadSettings = "same";
+    rememberSettings();
+    syncUrl();
+    invalidateDiffBuild();
+    if (baseNb && headNb) updateActions();
+    openSettingsDialog("current");
+  });
   btnSettingsClose.addEventListener("click", function () {
     settingsDialog.close();
   });

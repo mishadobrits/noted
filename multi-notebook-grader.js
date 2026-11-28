@@ -9,9 +9,15 @@
   var taskInput = document.getElementById("task-file");
   var notesInput = document.getElementById("notes-files");
   var notesFileList = document.getElementById("notes-file-list");
+  var downloadSettingsButton = document.getElementById("download-settings");
+  var uploadSettingsButton = document.getElementById("upload-settings");
+  var settingsFileInput = document.getElementById("settings-file");
   var loadStatus = document.getElementById("load-status");
   var columnsRoot = document.getElementById("columns");
   var columnsViewport = document.getElementById("columns-viewport");
+  var tableView = document.getElementById("table-view");
+  var gradeMatrix = document.getElementById("grade-matrix");
+  var toggleTableView = document.getElementById("toggle-table-view");
   var gradeDialog = document.getElementById("grade-dialog");
   var gradeForm = document.getElementById("grade-form");
   var gradeContext = document.getElementById("grade-context");
@@ -21,6 +27,11 @@
   var gradeNotesList = document.getElementById("grade-notes-list");
   var gradeDestination = document.getElementById("grade-destination");
   var gradeSubmit = document.getElementById("grade-submit");
+  var gradeOpenContext = document.getElementById("grade-open-context");
+  var matrixCellDialog = document.getElementById("matrix-cell-dialog");
+  var matrixCellContext = document.getElementById("matrix-cell-context");
+  var matrixCellNotesList = document.getElementById("matrix-cell-notes-list");
+  var matrixOpenContext = document.getElementById("matrix-open-context");
   var notebookGradeDialog = document.getElementById("notebook-grade-dialog");
   var notebookGradeForm = document.getElementById("notebook-grade-form");
   var notebookGradeContext = document.getElementById("notebook-grade-context");
@@ -29,10 +40,16 @@
   var toast = document.getElementById("toast");
   var navigationStatus = document.getElementById("navigation-status");
   var navigationStatusText = document.getElementById("navigation-status-text");
+  var contextNotebookInput = document.getElementById("context-notebook-file");
+  var contextNotebookDialog = document.getElementById("context-notebook-dialog");
+  var contextNotebookName = document.getElementById("context-notebook-name");
+  var contextNotebookWarning = document.getElementById("context-notebook-warning");
   var selectedStudentFiles = [];
   var selectedNotesFiles = [];
   var draggedStudentIndex = -1;
   var draggedStudentTarget = -1;
+  var contextNotebookColumn = null;
+  var pendingContextNotebook = null;
   var cache = MultiNotebookCache.create({
     namespace: "matrix-grader-notebooks",
     version: MultiNotebookCache.VERSION,
@@ -41,6 +58,74 @@
   });
   var DEFAULT_IGNORE_DELETION_PATTERNS = ["^[^A-Za-zА-Яа-яЁё0-9#]*$"];
   var DEFAULT_IGNORE_ADDITION_PATTERNS = ["^\\s*$"];
+  var HTML_EXPORT_SETTING_KEYS = [
+    "compactHtml", "hideTallOutputs", "includeNotes", "allowNotes", "allowNoteAnchors",
+    "noteFocusHighlighting", "autoColorNotes", "showNoteCopyButtons",
+    "notesHorizontalGap", "noteConnectorThickness", "defaultDownloadSettings"
+  ];
+
+  function normalizeNotesHorizontalGap(value) {
+    if (value == null || value === "") return 5.125;
+    var parsed = Number(value);
+    if (!Number.isFinite(parsed)) return 5.125;
+    return Math.max(0.5, Math.min(8, Math.round(parsed * 8) / 8));
+  }
+
+  function normalizeNoteConnectorThickness(value) {
+    if (value == null || value === "") return 0.140625;
+    var parsed = Number(value);
+    if (!Number.isFinite(parsed)) return 0.140625;
+    return Math.max(0.0625, Math.min(0.5, Math.round(parsed * 64) / 64));
+  }
+
+  function defaultHtmlExportSettings() {
+    return {
+      hideTallOutputs: true,
+      allowNotes: true,
+      allowNoteAnchors: true,
+      noteFocusHighlighting: false,
+      autoColorNotes: false,
+      showNoteCopyButtons: true,
+      notesHorizontalGap: 5.125,
+      noteConnectorThickness: 0.140625,
+      defaultDownloadSettings: "same"
+    };
+  }
+
+  function normalizeHtmlExportSettings(parsed, defaults, path, seen) {
+    defaults = defaults || defaultHtmlExportSettings();
+    path = path || "settings";
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(path + " must be an object");
+    }
+    seen = seen || [];
+    if (seen.indexOf(parsed) >= 0) throw new Error(path + " must not contain a cycle");
+    var nextSeen = seen.concat([parsed]);
+    function has(key) { return Object.prototype.hasOwnProperty.call(parsed, key); }
+    var result = {
+      hideTallOutputs: has("hideTallOutputs") ? parsed.hideTallOutputs !== false : defaults.hideTallOutputs,
+      allowNotes: has("allowNotes") ? parsed.allowNotes !== false : defaults.allowNotes,
+      allowNoteAnchors: has("allowNoteAnchors") ? parsed.allowNoteAnchors !== false : defaults.allowNoteAnchors,
+      noteFocusHighlighting: has("noteFocusHighlighting") ? parsed.noteFocusHighlighting === true : defaults.noteFocusHighlighting,
+      autoColorNotes: has("autoColorNotes") ? parsed.autoColorNotes === true : defaults.autoColorNotes,
+      showNoteCopyButtons: has("showNoteCopyButtons") ? parsed.showNoteCopyButtons !== false : defaults.showNoteCopyButtons,
+      notesHorizontalGap: has("notesHorizontalGap") ? normalizeNotesHorizontalGap(parsed.notesHorizontalGap) : defaults.notesHorizontalGap,
+      noteConnectorThickness: has("noteConnectorThickness") ? normalizeNoteConnectorThickness(parsed.noteConnectorThickness) : defaults.noteConnectorThickness
+    };
+    var nested = has("defaultDownloadSettings") ? parsed.defaultDownloadSettings : "same";
+    if (nested == null || nested === "same") result.defaultDownloadSettings = "same";
+    else if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+      result.defaultDownloadSettings = normalizeHtmlExportSettings(
+        nested,
+        result,
+        path + ".defaultDownloadSettings",
+        nextSeen
+      );
+    } else throw new Error(path + '.defaultDownloadSettings must be "same" or an object');
+    return result;
+  }
+
+  var initialHtmlExportSettings = defaultHtmlExportSettings();
 
   var state = {
     base: null,
@@ -73,12 +158,66 @@
     regionWarmTimer: 0,
     warmSweepTimer: 0,
     resizeTimer: 0,
+    viewMode: "notebooks",
+    tableGeneration: 0,
+    inspectingTask: null,
+    inspectingStudent: null,
   };
 
   function setStatus(message, isError) {
     loadStatus.textContent = message;
     loadStatus.classList.toggle("error", !!isError);
   }
+
+  function settingsEnvelope() {
+    return {
+      format: "noted-html-export-settings",
+      version: 1,
+      settings: initialHtmlExportSettings
+    };
+  }
+
+  function applySettingsFile(text, label) {
+    var parsed = JSON.parse(String(text || ""));
+    var source = parsed && parsed.format === "noted-html-export-settings"
+      ? parsed.settings
+      : parsed;
+    if (!source || typeof source !== "object" || Array.isArray(source) ||
+        !HTML_EXPORT_SETTING_KEYS.some(function (key) {
+          return Object.prototype.hasOwnProperty.call(source, key);
+        })) {
+      throw new Error((label || "File") + " does not contain HTML export settings.");
+    }
+    initialHtmlExportSettings = normalizeHtmlExportSettings(
+      source,
+      defaultHtmlExportSettings(),
+      (label || "File") + ".settings"
+    );
+  }
+
+  downloadSettingsButton.addEventListener("click", function () {
+    download("html-export-settings.json", settingsEnvelope());
+    setStatus("Downloaded the HTML export settings.", false);
+  });
+  uploadSettingsButton.addEventListener("click", function () {
+    settingsFileInput.value = "";
+    settingsFileInput.click();
+  });
+  settingsFileInput.addEventListener("change", function () {
+    var file = settingsFileInput.files && settingsFileInput.files[0];
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onerror = function () { setStatus("Could not read HTML export settings.", true); };
+    reader.onload = function () {
+      try {
+        applySettingsFile(String(reader.result || ""), file.name);
+        setStatus("Loaded HTML export settings from " + file.name + ".", false);
+      } catch (error) {
+        setStatus("Could not load HTML export settings: " + (error && error.message ? error.message : error), true);
+      }
+    };
+    reader.readAsText(file);
+  });
 
   function fileActionButton(action, label) {
     var button = document.createElement("button");
@@ -419,7 +558,13 @@
   }
 
   function artifactCacheKey(column) {
-    return column.cachePrefix + "|lightweight-artifact";
+    var profile = JSON.stringify(initialHtmlExportSettings);
+    var hash = 2166136261;
+    for (var index = 0; index < profile.length; index += 1) {
+      hash ^= profile.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    return column.cachePrefix + "|lightweight-artifact|settings-" + (hash >>> 0).toString(16);
   }
 
   function outputHeightCacheKey(column) {
@@ -587,10 +732,13 @@
       var html = IpynbToHtml.convertNotebookToHtml(column.merged, {
         title: column.name,
         sourceName: state.baseName + " → " + column.name,
+        baseNotebook: state.base,
+        baseSourceName: state.baseName,
         exportNotebook: column.notebook,
         exportSourceName: column.name,
         noteStorageKey: "multi-grader::" + state.baseName + "::" + column.name,
         notes: [],
+        defaultDownloadSettings: initialHtmlExportSettings,
         diffInitialMode: "filtered",
         diffIgnoreDeletionPatterns: DEFAULT_IGNORE_DELETION_PATTERNS,
         diffIgnoreAdditionPatterns: DEFAULT_IGNORE_ADDITION_PATTERNS,
@@ -673,12 +821,53 @@
     setTimeout(function () { URL.revokeObjectURL(link.href); link.remove(); }, 0);
   }
 
+  function workGradeSummary(column) {
+    var studentIndex = column.index;
+    var notebookGrade = state.notebookGrades[notebookGradeKey(studentIndex)];
+    if (notebookGrade && Number.isFinite(Number(notebookGrade.grade))) {
+      return {
+        mark: Number(notebookGrade.grade),
+        ungradedPoints: 0,
+        ungradedTasks: 0,
+      };
+    }
+    var mark = 0;
+    var ungradedPoints = 0;
+    var ungradedTasks = 0;
+    state.tasks.forEach(function (task, taskIndex) {
+      var grade = state.grades[gradeKey(taskIndex, studentIndex)];
+      if (grade && grade.grade != null && Number.isFinite(Number(grade.grade))) {
+        mark += Number(grade.grade);
+      } else {
+        ungradedTasks += 1;
+        ungradedPoints += Number(task.points) || 0;
+      }
+    });
+    return {
+      mark: mark,
+      ungradedPoints: ungradedPoints,
+      ungradedTasks: ungradedTasks,
+    };
+  }
+
+  function gradeSummaryPrefix(column) {
+    var summary = workGradeSummary(column);
+    var prefix = String(summary.mark) + "_";
+    if (summary.ungradedTasks) prefix += "\uff1f\u2044" + String(summary.ungradedPoints) + "_";
+    return prefix;
+  }
+
+  function gradedWorkFileName(column, name) {
+    return gradeSummaryPrefix(column) + name;
+  }
+
   function downloadOriginalNotebook(column) {
+    var name = gradedWorkFileName(column, column.name);
     if (column.submission.file) {
-      downloadBlobFile(column.name, column.submission.file);
+      downloadBlobFile(name, column.submission.file);
       return;
     }
-    downloadBlobFile(column.name, new Blob(
+    downloadBlobFile(name, new Blob(
       [JSON.stringify(column.notebook || column.submission.notebook, null, 1)],
       { type: "application/x-ipynb+json" }
     ));
@@ -699,19 +888,36 @@
     showToast("Preparing complete HTML…");
     return sourceModel(column).then(function () {
       var activeDiffMode = column.doc && column.doc.body.getAttribute("data-diff-mode") || column.diffMode || "filtered";
+      var notebookState = column.win && column.win.__IPYNB_TO_HTML__;
+      var exportSettings = notebookState && typeof notebookState.getHtmlExportSettings === "function"
+        ? notebookState.getHtmlExportSettings()
+        : {};
       var html = IpynbToHtml.convertNotebookToHtml(column.merged, {
         title: column.name,
         sourceName: state.baseName + " → " + column.name,
+        baseNotebook: state.base,
+        baseSourceName: state.baseName,
         exportNotebook: column.notebook,
         exportSourceName: column.name,
         noteStorageKey: "multi-grader::" + state.baseName + "::" + column.name,
         notes: currentColumnNotes(column),
+        allowNotes: exportSettings.allowNotes !== false,
+        allowNoteAnchors: exportSettings.allowNoteAnchors !== false,
+        hideTallOutputs: exportSettings.hideTallOutputs !== false,
+        compactHtml: true,
+        notesHorizontalGap: exportSettings.notesHorizontalGap,
+        noteConnectorThickness: exportSettings.noteConnectorThickness,
+        noteFocusHighlighting: exportSettings.noteFocusHighlighting === true,
+        autoColorNotes: exportSettings.autoColorNotes === true,
+        showNoteCopyButtons: exportSettings.showNoteCopyButtons !== false,
+        defaultDownloadSettings: exportSettings.defaultDownloadSettings,
         diffInitialMode: activeDiffMode,
         diffExportMode: activeDiffMode,
         diffIgnoreDeletionPatterns: DEFAULT_IGNORE_DELETION_PATTERNS,
         diffIgnoreAdditionPatterns: DEFAULT_IGNORE_ADDITION_PATTERNS,
       });
-      downloadBlobFile(column.name.replace(/\.ipynb$/i, "") + ".html", new Blob([html], { type: "text/html;charset=utf-8" }));
+      var name = gradedWorkFileName(column, column.name.replace(/\.ipynb$/i, "") + ".html");
+      downloadBlobFile(name, new Blob([html], { type: "text/html;charset=utf-8" }));
       showToast("Complete HTML prepared.");
     }).catch(function (error) { showToast(error.message); });
   }
@@ -855,6 +1061,10 @@
     resetColumnDomMaps(column);
     var notebookState = win.__IPYNB_TO_HTML__;
     if (notebookState) {
+      notebookState.baseNotebook = state.base;
+      notebookState.baseSourceName = state.baseName;
+      notebookState.exportNotebook = column.notebook;
+      notebookState.exportSourceName = column.name;
       try { notebookState.notes = JSON.parse(JSON.stringify(column.notes || [])); }
       catch (error) { notebookState.notes = column.notes || []; }
       var initialIndex = column.artifact && column.artifact.cellIndexById
@@ -910,6 +1120,17 @@
           }
         }
       });
+      if (entry[1] === "downloadAsHtml") {
+        button.classList.add("js-download-html");
+        button.title = "Right-click for HTML export settings";
+        button.addEventListener("contextmenu", function (event) {
+          event.preventDefault();
+          var notebookState = column.win && column.win.__IPYNB_TO_HTML__;
+          if (notebookState && typeof notebookState.openHtmlExportSettings === "function") {
+            notebookState.openHtmlExportSettings();
+          }
+        });
+      }
       downloads.appendChild(button);
     });
     var page = doc.querySelector(".page");
@@ -961,6 +1182,198 @@
       column.host = host;
     });
     return Promise.resolve();
+  }
+
+  function taskWindow(taskIndex) {
+    return {
+      start: taskIndex > 0 ? state.tasks[taskIndex - 1].endCell + 1 : 0,
+      end: state.tasks[taskIndex].endCell,
+    };
+  }
+
+  function matrixCell(taskIndex, studentIndex) {
+    return gradeMatrix.querySelector(
+      '.matrix-cell[data-task-index="' + taskIndex + '"][data-student-index="' + studentIndex + '"]'
+    );
+  }
+
+  function updateMatrixCell(taskIndex, studentIndex) {
+    var button = matrixCell(taskIndex, studentIndex);
+    var column = state.columns[studentIndex];
+    if (!button || !column) return;
+    var grade = state.grades[gradeKey(taskIndex, studentIndex)];
+    var notebookGrade = state.notebookGrades[notebookGradeKey(studentIndex)];
+    var ready = !!column.artifact;
+    var automatic = ready && !taskHasRawDiff(column, taskIndex);
+    var graded = !!notebookGrade || !!grade;
+    button.classList.toggle("is-loading", !ready);
+    button.classList.toggle("is-automatic", automatic);
+    button.classList.toggle("is-graded", ready && graded && !automatic);
+    button.classList.toggle("is-ungraded", ready && !graded && !automatic);
+    button.disabled = false;
+    button.setAttribute("aria-busy", ready ? "false" : "true");
+    var gradeLabel = button.querySelector(".matrix-cell-grade");
+    var notesLabel = button.querySelector(".matrix-cell-notes");
+    if (!ready) {
+      gradeLabel.textContent = "";
+      notesLabel.textContent = "";
+      return;
+    }
+    if (notebookGrade) gradeLabel.textContent = String(notebookGrade.grade);
+    else if (automatic) gradeLabel.textContent = "0";
+    else if (grade) gradeLabel.textContent = String(grade.grade);
+    else gradeLabel.textContent = "";
+    var noteCount = notesForTask(column, taskIndex).length;
+    notesLabel.textContent = noteCount + " notes";
+    button.setAttribute("aria-label", state.tasks[taskIndex].title + ", " + column.name + ", " +
+      gradeLabel.textContent + ", " + notesLabel.textContent);
+  }
+
+  function updateMatrixStudent(studentIndex) {
+    state.tasks.forEach(function (task, taskIndex) {
+      updateMatrixCell(taskIndex, studentIndex);
+    });
+    updateMatrixSummary(studentIndex);
+  }
+
+  function updateMatrixSummary(studentIndex) {
+    var column = state.columns[studentIndex];
+    var cell = tableView.querySelector('.matrix-summary[data-student-index="' + studentIndex + '"]');
+    if (!column || !cell) return;
+    var notebookGrade = state.notebookGrades[notebookGradeKey(studentIndex)];
+    var ready = !!column.artifact || !!notebookGrade;
+    cell.classList.toggle("is-loading", !ready);
+    if (!ready) {
+      cell.innerHTML = '<span class="matrix-summary-mark">Preparing\u2026</span>';
+      return;
+    }
+    var summary = workGradeSummary(column);
+    cell.classList.toggle("is-complete", !summary.ungradedTasks);
+    cell.classList.toggle("is-incomplete", !!summary.ungradedTasks);
+    cell.innerHTML = '<span class="matrix-summary-mark"></span><span class="matrix-summary-status"></span>';
+    cell.querySelector(".matrix-summary-mark").textContent = String(summary.mark) + " points";
+    cell.querySelector(".matrix-summary-status").textContent = summary.ungradedTasks
+      ? "?/" + String(summary.ungradedPoints) + " left"
+      : "Complete";
+  }
+
+  function syncMatrixSummaryLayout() {
+    var summaries = tableView.querySelector(".matrix-summaries");
+    var headings = Array.from(gradeMatrix.querySelectorAll("thead th"));
+    if (!summaries || !headings.length) return;
+    var widths = headings.map(function (heading) { return heading.getBoundingClientRect().width; });
+    summaries.style.gridTemplateColumns = widths.map(function (width) { return width + "px"; }).join(" ");
+    summaries.style.width = widths.reduce(function (sum, width) { return sum + width; }, 0) + "px";
+  }
+
+  function updateMatrix() {
+    if (!gradeMatrix || !gradeMatrix.childNodes.length) return;
+    state.columns.forEach(function (column) { updateMatrixStudent(column.index); });
+  }
+
+  function renderGradeMatrix() {
+    var previousSummaries = tableView.querySelector(".matrix-summaries");
+    if (previousSummaries) previousSummaries.remove();
+    gradeMatrix.replaceChildren();
+    var head = document.createElement("thead");
+    var headRow = document.createElement("tr");
+    var corner = document.createElement("th");
+    corner.className = "task-heading";
+    corner.scope = "col";
+    corner.textContent = "Task × student";
+    headRow.appendChild(corner);
+    state.columns.forEach(function (column) {
+      var th = document.createElement("th");
+      th.scope = "col";
+      th.textContent = column.name;
+      th.title = column.name;
+      headRow.appendChild(th);
+    });
+    head.appendChild(headRow);
+    gradeMatrix.appendChild(head);
+    var body = document.createElement("tbody");
+    state.tasks.forEach(function (task, taskIndex) {
+      var row = document.createElement("tr");
+      var heading = document.createElement("th");
+      heading.className = "task-heading";
+      heading.scope = "row";
+      heading.textContent = task.title + " · " + task.points + " points";
+      row.appendChild(heading);
+      state.columns.forEach(function (column, studentIndex) {
+        var td = document.createElement("td");
+        var button = document.createElement("button");
+        button.type = "button";
+        button.className = "matrix-cell is-loading";
+        button.dataset.taskIndex = String(taskIndex);
+        button.dataset.studentIndex = String(studentIndex);
+        button.innerHTML = '<strong class="matrix-cell-grade"></strong>' +
+          '<span class="matrix-cell-notes"></span>';
+        button.addEventListener("click", function () {
+          openMatrixCellDetails(taskIndex, studentIndex);
+        });
+        td.appendChild(button);
+        row.appendChild(td);
+      });
+      body.appendChild(row);
+    });
+    gradeMatrix.appendChild(body);
+    var summaries = document.createElement("div");
+    summaries.className = "matrix-summaries";
+    summaries.setAttribute("aria-label", "Grade summaries by student");
+    var summarySpacer = document.createElement("div");
+    summarySpacer.className = "matrix-summary-spacer";
+    summarySpacer.setAttribute("aria-hidden", "true");
+    summaries.appendChild(summarySpacer);
+    state.columns.forEach(function (column, studentIndex) {
+      var summary = document.createElement("div");
+      summary.className = "matrix-summary is-loading";
+      summary.dataset.studentIndex = String(studentIndex);
+      summary.innerHTML = '<span class="matrix-summary-mark">Preparing\u2026</span>';
+      summaries.appendChild(summary);
+    });
+    tableView.appendChild(summaries);
+    syncMatrixSummaryLayout();
+    requestAnimationFrame(syncMatrixSummaryLayout);
+    updateMatrix();
+  }
+
+  function prepareGradeMatrix() {
+    var generation = ++state.tableGeneration;
+    return state.columns.reduce(function (promise, column) {
+      return promise.then(function () {
+        if (generation !== state.tableGeneration || state.viewMode !== "table") return null;
+        return ensureArtifact(column).then(function () {
+          if (generation !== state.tableGeneration) return null;
+          updateMatrixStudent(column.index);
+          if (column.index !== state.activeIndex) releaseHeavyNotebook(column, true);
+          return column;
+        });
+      });
+    }, Promise.resolve()).catch(function (error) {
+      if (generation === state.tableGeneration) showToast(error.message);
+    });
+  }
+
+  function setViewMode(mode) {
+    var table = mode === "table";
+    state.viewMode = table ? "table" : "notebooks";
+    tableView.hidden = !table;
+    columnsViewport.hidden = table;
+    toggleTableView.textContent = table ? "Notebook view" : "Table view";
+    toggleTableView.setAttribute("aria-pressed", table ? "true" : "false");
+    if (table) {
+      state.warmGeneration += 1;
+      state.regionWarmGeneration += 1;
+      clearTimeout(state.regionWarmTimer);
+      state.regionWarmTimer = 0;
+      cancelWarmOutputSweep();
+      renderGradeMatrix();
+      prepareGradeMatrix();
+    } else {
+      state.tableGeneration += 1;
+      alignColumnsToSelected();
+      if (!app.hidden) scheduleWarmNeighborhood();
+    }
   }
 
   function nearestLogicalCellId(artifact, logicalIndex) {
@@ -1947,31 +2360,61 @@
     var notes = currentColumnNotes(column);
     var byId = Object.create(null);
     notes.forEach(function (note) { byId[String(note.note_id)] = note; });
-    var task = state.tasks[taskIndex];
+    var windowRange = taskWindow(taskIndex);
     return notes.map(function (note) {
       return { note: note, ranges: noteRanges(column, note, byId) };
     }).filter(function (entry) {
       return entry.ranges.some(function (range) {
-        return range.start <= task.endCell && range.end >= task.startCell;
+        return range.start <= windowRange.end && range.end >= windowRange.start;
       });
     });
   }
 
-  function noteJumpTarget(entry, taskIndex) {
-    var boundary = taskIndex > 0 ? state.tasks[taskIndex - 1].endCell + 1 : 0;
-    var candidates = entry.ranges.filter(function (range) {
-      return range.end >= boundary;
+  function noteAnchorTargets(entry, taskIndex) {
+    var windowRange = taskWindow(taskIndex);
+    var seen = Object.create(null);
+    return entry.ranges.filter(function (range) {
+      return range.start <= windowRange.end && range.end >= windowRange.start;
     }).map(function (range) {
       return {
-        logicalIndex: Math.max(boundary, range.start),
+        logicalIndex: Math.max(windowRange.start, range.start),
         anchorIndex: range.anchorIndex,
+        boundary: windowRange.start,
       };
+    }).filter(function (target) {
+      var key = target.anchorIndex + ":" + target.logicalIndex;
+      if (seen[key]) return false;
+      seen[key] = true;
+      return true;
     }).sort(function (a, b) {
       return a.logicalIndex - b.logicalIndex || a.anchorIndex - b.anchorIndex;
     });
-    if (!candidates.length) return null;
-    candidates[0].boundary = boundary;
-    return candidates[0];
+  }
+
+  function noteJumpTarget(entry, taskIndex) {
+    return noteAnchorTargets(entry, taskIndex)[0] || null;
+  }
+
+  function firstAnchorLogicalIndex(column, taskIndex) {
+    var targets = [];
+    notesForTask(column, taskIndex).forEach(function (entry) {
+      targets = targets.concat(noteAnchorTargets(entry, taskIndex));
+    });
+    targets.sort(function (a, b) { return a.logicalIndex - b.logicalIndex; });
+    return targets.length ? targets[0].logicalIndex : null;
+  }
+
+  function taskEntryLogicalIndex(column, taskIndex) {
+    var task = state.tasks[taskIndex];
+    var windowRange = taskWindow(taskIndex);
+    var candidates = [task.startCell];
+    var firstDiff = (column.artifact.rawDiffLogicalIndices || []).find(function (logicalIndex) {
+      return logicalIndex >= windowRange.start && logicalIndex <= windowRange.end;
+    });
+    var firstAnchor = firstAnchorLogicalIndex(column, taskIndex);
+    if (firstDiff != null) candidates.push(firstDiff);
+    if (firstAnchor != null) candidates.push(firstAnchor);
+    return Math.min.apply(Math, candidates);
   }
 
   function elementLogicalIndex(element) {
@@ -1979,11 +2422,8 @@
     return logical ? Number(logical.getAttribute("data-logical-index")) : NaN;
   }
 
-  function showNoteInNotebook(column, note, target) {
+  function revealNoteInNotebook(column, note, target) {
     if (!column || !column.doc || !target) return;
-    gradeDialog.close();
-    state.gradingTask = null;
-    state.gradingStudent = null;
     var noteId = String(note.note_id);
     var anchorIndex = String(target.anchorIndex);
     var matching = Array.from(column.doc.querySelectorAll("[data-note][data-anchor]")).filter(function (element) {
@@ -1993,8 +2433,8 @@
     }).filter(function (entry) {
       return !Number.isFinite(entry.logicalIndex) || entry.logicalIndex >= target.boundary;
     }).sort(function (a, b) {
-      var left = Number.isFinite(a.logicalIndex) ? a.logicalIndex : Number.MAX_SAFE_INTEGER;
-      var right = Number.isFinite(b.logicalIndex) ? b.logicalIndex : Number.MAX_SAFE_INTEGER;
+      var left = Number.isFinite(a.logicalIndex) ? Math.abs(a.logicalIndex - target.logicalIndex) : Number.MAX_SAFE_INTEGER;
+      var right = Number.isFinite(b.logicalIndex) ? Math.abs(b.logicalIndex - target.logicalIndex) : Number.MAX_SAFE_INTEGER;
       return left - right;
     });
     var card = column.doc.getElementById("note-comment-" + noteId);
@@ -2016,14 +2456,43 @@
     scheduleSync();
   }
 
-  function renderGradeNotes(column, taskIndex) {
-    gradeNotesList.replaceChildren();
+  function openNotebookLogicalTarget(column, taskIndex, logicalIndex) {
+    if (!column) return Promise.resolve(null);
+    gradeDialog.close();
+    if (matrixCellDialog.open) matrixCellDialog.close();
+    state.gradingTask = null;
+    state.gradingStudent = null;
+    setViewMode("notebooks");
+    state.currentTask = taskIndex;
+    state.currentLogicalIndex = logicalIndex;
+    state.basePosition = { logicalIndex: logicalIndex, progress: 0 };
+    return selectColumn(column.index, false).then(function (selected) {
+      if (!selected) return null;
+      setCurrentTask(taskIndex);
+      state.basePosition = { logicalIndex: logicalIndex, progress: 0 };
+      return Promise.resolve(scrollToLogical(selected, state.basePosition)).then(function () {
+        setFocusedCell(selected, cellAtReadingPosition(selected), false);
+        scheduleSync();
+        return selected;
+      });
+    });
+  }
+
+  function showNoteInNotebook(column, note, target, taskIndex) {
+    if (!column || !target) return;
+    openNotebookLogicalTarget(column, taskIndex, target.logicalIndex).then(function (selected) {
+      if (selected) revealNoteInNotebook(selected, note, target);
+    }).catch(function (error) { showToast(error.message); });
+  }
+
+  function renderTaskNotes(container, column, taskIndex) {
+    container.replaceChildren();
     var entries = notesForTask(column, taskIndex);
     if (!entries.length) {
       var empty = document.createElement("p");
       empty.className = "grade-notes-empty";
-      empty.textContent = "No notes for this task.";
-      gradeNotesList.appendChild(empty);
+      empty.textContent = "No notes in this task window.";
+      container.appendChild(empty);
       return;
     }
     entries.forEach(function (entry) {
@@ -2037,7 +2506,13 @@
       if (sourceCard) {
         var header = sourceCard.querySelector(".note-card-header");
         var body = sourceCard.querySelector(".note-card-body");
-        if (header) content.appendChild(document.importNode(header, true));
+        if (header) {
+          var importedHeader = document.importNode(header, true);
+          Array.from(importedHeader.querySelectorAll(".note-card-actions")).forEach(function (action) {
+            action.remove();
+          });
+          content.appendChild(importedHeader);
+        }
         if (body) content.appendChild(document.importNode(body, true));
       }
       if (!content.childNodes.length) {
@@ -2046,17 +2521,54 @@
         fallback.textContent = note.header || note.comment || "Highlight without text";
         content.appendChild(fallback);
       }
-      var target = noteJumpTarget(entry, taskIndex);
-      var button = document.createElement("button");
-      button.type = "button";
-      button.textContent = "Show in notebook";
-      button.disabled = !target;
-      if (!target) button.title = "No note anchor exists after the previous task.";
-      button.addEventListener("click", function () { showNoteInNotebook(column, note, target); });
+      var actions = document.createElement("div");
+      actions.className = "grade-note-actions";
+      var targets = noteAnchorTargets(entry, taskIndex);
+      targets.forEach(function (target) {
+        var button = document.createElement("button");
+        button.type = "button";
+        button.className = "grade-note-anchor";
+        button.textContent = "Go to anchor " + (target.anchorIndex + 1) + " · cell " + (target.logicalIndex + 1);
+        button.addEventListener("click", function () {
+          showNoteInNotebook(column, note, target, taskIndex);
+        });
+        actions.appendChild(button);
+      });
       row.appendChild(content);
-      row.appendChild(button);
-      gradeNotesList.appendChild(row);
+      row.appendChild(actions);
+      container.appendChild(row);
     });
+  }
+
+  function renderGradeNotes(column, taskIndex) {
+    renderTaskNotes(gradeNotesList, column, taskIndex);
+  }
+
+  function openMatrixCellDetails(taskIndex, studentIndex) {
+    var column = state.columns[studentIndex];
+    if (!column) return;
+    if (!column.artifact) {
+      showToast("Preparing " + column.name + "…");
+      ensureArtifact(column).then(function () {
+        updateMatrixStudent(studentIndex);
+        openMatrixCellDetails(taskIndex, studentIndex);
+      }).catch(function (error) { showToast(error.message); });
+      return;
+    }
+    var task = state.tasks[taskIndex];
+    var grade = state.grades[gradeKey(taskIndex, studentIndex)];
+    var notebookGrade = state.notebookGrades[notebookGradeKey(studentIndex)];
+    var status = notebookGrade
+      ? "Notebook grade: " + notebookGrade.grade + " / " + notebookGrade.maximum
+      : grade
+        ? (grade.source === "automatic-no-diff" ? "Automatic: 0" : "Grade: " + grade.grade + " / " + task.points)
+        : "Not graded";
+    state.inspectingTask = taskIndex;
+    state.inspectingStudent = studentIndex;
+    matrixCellContext.textContent = column.name + " · " + task.title + " · " + status;
+    renderTaskNotes(matrixCellNotesList, column, taskIndex);
+    if (matrixCellDialog.open) matrixCellDialog.close();
+    matrixCellDialog.showModal();
   }
 
   function taskHasRawDiff(column, taskIndex) {
@@ -2096,10 +2608,26 @@
 
   function openGradeDialog(taskIndex) {
     setCurrentTask(taskIndex);
+    openGradeDialogForStudent(taskIndex, state.activeIndex);
+  }
+
+  function openGradeDialogForStudent(taskIndex, studentIndex) {
+    var column = state.columns[studentIndex];
+    if (!column) return;
+    if (!column.artifact) {
+      showToast("Preparing " + column.name + "…");
+      ensureArtifact(column).then(function () {
+        updateMatrixStudent(studentIndex);
+        openGradeDialogForStudent(taskIndex, studentIndex);
+      }).catch(function (error) { showToast(error.message); });
+      return;
+    }
+    setCurrentTask(taskIndex);
     state.gradingTask = taskIndex;
-    state.gradingStudent = state.activeIndex;
+    state.gradingStudent = studentIndex;
     updateTaskGradeDialog();
-    renderGradeNotes(state.columns[state.activeIndex], taskIndex);
+    renderGradeNotes(column, taskIndex);
+    if (gradeDialog.open) gradeDialog.close();
     gradeDialog.showModal();
     setTimeout(function () {
       if (gradeValue.disabled) gradeSubmit.focus();
@@ -2171,6 +2699,7 @@
           : "Not graded";
       }
     });
+    updateMatrix();
   }
 
   function isEditable(target) {
@@ -2179,21 +2708,164 @@
     return target.isContentEditable || /^(input|textarea|select|button)$/.test(tag);
   }
 
+  function isTextEditingTarget(target) {
+    if (!target) return false;
+    var element = target.nodeType === 1 ? target : target.parentElement;
+    if (!element || !element.closest) return false;
+    return element.isContentEditable || !!element.closest("input, textarea, select");
+  }
+
   function handleNavigationKey(event) {
     var ownerDocument = event.target && event.target.ownerDocument;
     var notebookModalOpen = ownerDocument && ownerDocument !== document && ownerDocument.querySelector(".modal-backdrop.open");
-    if (event.defaultPrevented || isEditable(event.target) || gradeDialog.open || notebookGradeDialog.open || notebookModalOpen) return;
+    var dialogOpen = gradeDialog.open || matrixCellDialog.open || notebookGradeDialog.open || notebookModalOpen;
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      if (dialogOpen || isTextEditingTarget(event.target)) return;
+      // Consume the key before the horizontally scrollable viewport or a
+      // focused notebook toolbar button can use it as browser navigation.
+      event.preventDefault();
+      event.stopPropagation();
+      selectColumn(state.requestedIndex + (event.key === "ArrowLeft" ? -1 : 1), true);
+      return;
+    }
+    if (event.defaultPrevented || isEditable(event.target) || dialogOpen) return;
     if (event.key === "Enter") {
       event.preventDefault();
       gradeFocusedTask(event.target);
-    } else if (event.key === "ArrowLeft") {
-      event.preventDefault();
-      selectColumn(state.requestedIndex - 1, true);
-    } else if (event.key === "ArrowRight") {
-      event.preventDefault();
-      selectColumn(state.requestedIndex + 1, true);
     }
   }
+
+  function contextReplacementTaskDefinitions(baseNotebook) {
+    var cells = (baseNotebook && baseNotebook.cells) || [];
+    return state.tasks.map(function (task) {
+      var start = cells[task.startCell];
+      var end = cells[task.endCell];
+      return {
+        start_cell_id: start && start.id,
+        end_cell_id: end && end.id,
+        points: task.points,
+      };
+    });
+  }
+
+  function contextReplacementSubmissions() {
+    return state.columns.map(function (column) {
+      var notes = currentColumnNotes(column);
+      return Object.assign({}, column.submission, {
+        name: column.name,
+        notebook: column.notebook || column.submission.notebook || null,
+        notes: notes ? JSON.parse(JSON.stringify(notes)) : [],
+      });
+    });
+  }
+
+  function openContextNotebookPicker(sourceWindow) {
+    contextNotebookColumn = state.columns.find(function (column) { return column.win === sourceWindow; }) ||
+      state.columns[state.activeIndex] || null;
+    contextNotebookInput.value = "";
+    contextNotebookInput.click();
+  }
+
+  function showContextNotebookDialog(file, notebook) {
+    pendingContextNotebook = { file: file, notebook: notebook };
+    contextNotebookName.textContent = "\u201c" + file.name + "\u201d was selected. Which side should it replace?";
+    var notes = contextNotebookColumn ? currentColumnNotes(contextNotebookColumn) : [];
+    contextNotebookWarning.hidden = !notes.length;
+    contextNotebookWarning.textContent = notes.length
+      ? notes.length + (notes.length === 1 ? " existing note will be kept" : " existing notes will be kept") +
+        " and remapped where possible."
+      : "";
+    contextNotebookDialog.showModal();
+  }
+
+  function applyContextNotebookReplacement(choice) {
+    if (choice === "cancel" || !pendingContextNotebook || !contextNotebookColumn) {
+      pendingContextNotebook = null;
+      contextNotebookColumn = null;
+      if (contextNotebookDialog.open) contextNotebookDialog.close();
+      return;
+    }
+    var replacement = pendingContextNotebook;
+    var targetIndex = contextNotebookColumn.index;
+    var submissions = contextReplacementSubmissions();
+    var nextBase = state.base;
+    var nextBaseName = state.baseName;
+    var nextBaseIdentity = state.baseIdentity;
+    if (choice === "base") {
+      nextBase = replacement.notebook;
+      nextBaseName = replacement.file.name;
+      nextBaseIdentity = cache.fileIdentity(replacement.file);
+    } else {
+      if (submissions[targetIndex].notes && contextNotebookColumn.notebook &&
+          window.NotebookDiff && typeof NotebookDiff.remapNotesBetweenNotebooks === "function") {
+        submissions[targetIndex].notes = NotebookDiff.remapNotesBetweenNotebooks(
+          submissions[targetIndex].notes,
+          contextNotebookColumn.notebook,
+          replacement.notebook
+        );
+      }
+      submissions[targetIndex] = Object.assign({}, submissions[targetIndex], {
+        name: replacement.file.name,
+        file: replacement.file,
+        notebook: replacement.notebook,
+        notesFile: null,
+      });
+    }
+    var taskDefinitions = contextReplacementTaskDefinitions(nextBase);
+    state.warmGeneration += 1;
+    state.openGeneration += 1;
+    state.regionWarmGeneration += 1;
+    cancelWarmOutputSweep();
+    state.columns.forEach(function (column) {
+      destroyColumnShell(column);
+      column.artifact = null;
+      releaseHeavyNotebook(column, true);
+    });
+    state.columns.forEach(function (column) {
+      destroyColumnShell(column);
+      column.artifact = null;
+      releaseHeavyNotebook(column, true);
+    });
+    pendingContextNotebook = null;
+    contextNotebookColumn = null;
+    contextNotebookDialog.close();
+    state.warmGeneration += 1;
+    state.openGeneration += 1;
+    state.regionWarmGeneration += 1;
+    setStatus("Rebuilding notebooks…", false);
+    openNotebooks(nextBase, nextBaseName, submissions, taskDefinitions, nextBaseIdentity)
+      .catch(function (error) { showToast(error.message); });
+  }
+
+  contextNotebookInput.addEventListener("change", function () {
+    var file = contextNotebookInput.files && contextNotebookInput.files[0];
+    if (!file) return;
+    readFile(file).then(function (notebook) {
+      if (!notebook || !Array.isArray(notebook.cells)) throw new Error(file.name + " is not a notebook.");
+      showContextNotebookDialog(file, notebook);
+    }).catch(function (error) { showToast(error.message); });
+  });
+  contextNotebookDialog.addEventListener("click", function (event) {
+    var button = event.target.closest && event.target.closest("[data-context-notebook-choice]");
+    if (button) applyContextNotebookReplacement(button.getAttribute("data-context-notebook-choice"));
+  });
+  contextNotebookDialog.addEventListener("cancel", function () {
+    pendingContextNotebook = null;
+    contextNotebookColumn = null;
+  });
+
+  window.NotedFileActions = {
+    handle: function (message, sourceWindow) {
+      if (!message || message.type !== "noted:file-action") return false;
+      if (message.action === "upload-notebook") {
+        openContextNotebookPicker(sourceWindow);
+        return true;
+      }
+      // The embedded notebook owns its remembered HTML settings in this view.
+      if (message.action === "html-settings") return false;
+      return false;
+    }
+  };
 
   function openNotebooks(base, baseName, submissions, taskDefinitions, baseIdentity) {
     if (!base || !Array.isArray(base.cells)) throw new Error("The base file is not a notebook.");
@@ -2267,8 +2939,12 @@
 
   document.addEventListener("keydown", handleNavigationKey, true);
   columnsViewport.addEventListener("wheel", handleHorizontalNotebookWheel, { passive: false });
+  toggleTableView.addEventListener("click", function () {
+    setViewMode(state.viewMode === "table" ? "notebooks" : "table");
+  });
   window.addEventListener("resize", function () {
     alignColumnsToSelected();
+    syncMatrixSummaryLayout();
     scheduleSync();
     clearTimeout(state.resizeTimer);
     state.resizeTimer = setTimeout(function () {
@@ -2279,12 +2955,7 @@
   });
 
   function nextStudentLogicalIndex(column, taskIndex) {
-    var taskStart = state.tasks[taskIndex].startCell;
-    var previousEnd = taskIndex > 0 ? state.tasks[taskIndex - 1].endCell : -1;
-    var firstDiff = (column.artifact.rawDiffLogicalIndices || []).find(function (logicalIndex) {
-      return logicalIndex > previousEnd;
-    });
-    return firstDiff == null ? taskStart : Math.min(taskStart, firstDiff);
+    return taskEntryLogicalIndex(column, taskIndex);
   }
 
   function navigateAfterGrade(destination, studentIndex, taskIndex) {
@@ -2354,10 +3025,33 @@
     navigateAfterGrade(destination, studentIndex, taskIndex);
   });
   gradeValue.addEventListener("input", function () { gradeValue.setCustomValidity(""); });
+  gradeOpenContext.addEventListener("click", function () {
+    var taskIndex = state.gradingTask;
+    var studentIndex = state.gradingStudent;
+    var column = state.columns[studentIndex];
+    if (!(taskIndex >= 0) || !column || !column.artifact) return;
+    openNotebookLogicalTarget(column, taskIndex, taskEntryLogicalIndex(column, taskIndex)).catch(function (error) {
+      showToast(error.message);
+    });
+  });
   document.getElementById("grade-cancel").addEventListener("click", function () {
     gradeDialog.close();
     state.gradingTask = null;
     state.gradingStudent = null;
+  });
+  matrixOpenContext.addEventListener("click", function () {
+    var taskIndex = state.inspectingTask;
+    var studentIndex = state.inspectingStudent;
+    var column = state.columns[studentIndex];
+    if (!(taskIndex >= 0) || !column || !column.artifact) return;
+    openNotebookLogicalTarget(column, taskIndex, taskEntryLogicalIndex(column, taskIndex)).catch(function (error) {
+      showToast(error.message);
+    });
+  });
+  document.getElementById("matrix-cell-close").addEventListener("click", function () {
+    matrixCellDialog.close();
+    state.inspectingTask = null;
+    state.inspectingStudent = null;
   });
   notebookGradeForm.addEventListener("submit", function (event) {
     event.preventDefault();
@@ -2424,10 +3118,13 @@
   });
   document.getElementById("change-files").addEventListener("click", function () {
     if (gradeDialog.open) gradeDialog.close();
+    if (matrixCellDialog.open) matrixCellDialog.close();
     if (notebookGradeDialog.open) notebookGradeDialog.close();
     state.gradingTask = null;
     state.gradingStudent = null;
     state.notebookGradingStudent = null;
+    state.inspectingTask = null;
+    state.inspectingStudent = null;
     state.warmGeneration += 1;
     state.openGeneration += 1;
     state.regionWarmGeneration += 1;
@@ -2443,6 +3140,7 @@
       releaseHeavyNotebook(column, true);
     });
     app.hidden = true;
+    setViewMode("notebooks");
     loader.hidden = false;
     setStatus("Choose one base notebook and one or more student submissions.", false);
   });
