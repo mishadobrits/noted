@@ -9481,10 +9481,19 @@ async function makeHtmlSelfContained(html) {
       n.classList.remove("diff-nav-flash");
     });
     const els = target.elements || [target.el];
-    els.forEach(function (el) { el.classList.add("diff-nav-flash"); });
+    const flashEls = [];
+    els.forEach(function (el) {
+      flashEls.push(el);
+      if (el.matches && el.matches(".tex-math-diff")) {
+        el.querySelectorAll(".noted-latex-diff-add, .noted-latex-diff-del").forEach(function (part) {
+          flashEls.push(part);
+        });
+      }
+    });
+    flashEls.forEach(function (el) { el.classList.add("diff-nav-flash"); });
     if (viewportFlashTimers["diff-nav-flash"]) clearTimeout(viewportFlashTimers["diff-nav-flash"]);
     viewportFlashTimers["diff-nav-flash"] = setTimeout(function () {
-      els.forEach(function (el) { el.classList.remove("diff-nav-flash"); });
+      flashEls.forEach(function (el) { el.classList.remove("diff-nav-flash"); });
     }, 1200);
   }
 

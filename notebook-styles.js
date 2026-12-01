@@ -1789,6 +1789,12 @@ mark.diff-inline.diff-nav-flash,
   outline: 2px solid var(--diff-add-ink);
   outline-offset: 2px;
 }
+.tex-math-diff .noted-latex-diff-add.diff-nav-flash,
+.tex-math-diff .noted-latex-diff-del.diff-nav-flash {
+  outline: 3px solid var(--prompt);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 1px var(--surface);
+}
 @media (max-width: 640px) {
   .viewport-nav {
     right: 0.5rem;
