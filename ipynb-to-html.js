@@ -83,6 +83,22 @@
     return Math.max(0.0625, Math.min(0.5, Math.round(parsed * 64) / 64));
   }
 
+  function normalizeNoteHeaderGroups(groups) {
+    if (!Array.isArray(groups)) return null;
+    return groups.map(function (group) {
+      if (!group || group.id == null) return null;
+      var criteria = Array.isArray(group.criteria)
+        ? group.criteria.map(function (value) { return String(value).trim(); }).filter(Boolean)
+        : [];
+      if (!criteria.length) return null;
+      return {
+        id: String(group.id),
+        name: String(group.name == null ? group.id : group.name).trim(),
+        criteria: criteria,
+      };
+    }).filter(Boolean);
+  }
+
   var DOWNLOAD_SETTING_KEYS = {
     compactHtml: true,
     hideTallOutputs: true,
@@ -730,6 +746,9 @@
   function makeNote(fields) {
     var n = {
       note_id: fields.note_id,
+      kind: fields.kind === "individual" ? "individual" : null,
+      individual_comment_id: fields.individual_comment_id == null ? null : String(fields.individual_comment_id),
+      confidence: fields.confidence != null && Number.isFinite(Number(fields.confidence)) ? Number(fields.confidence) : null,
       color: fields.color,
       color_mode: fields.color_mode === "manual" ? "manual" : (fields.color_mode === "auto" ? "auto" : null),
       header: fields.header || "",
@@ -798,6 +817,9 @@
   function noteSpanForAnchor(n, anchorIndex, start, end) {
     return makeNote({
       note_id: n.note_id,
+      kind: n.kind,
+      individual_comment_id: n.individual_comment_id,
+      confidence: n.confidence,
       color: n.color,
       color_mode: n.color_mode,
       header: n.header,
@@ -820,6 +842,9 @@
       anchors: (n.anchors || []).map(anchorToJsonObj),
     };
     if (n.color_mode === "auto" || n.color_mode === "manual") obj.color_mode = n.color_mode;
+    if (n.kind === "individual") obj.kind = "individual";
+    if (n.individual_comment_id) obj.individual_comment_id = String(n.individual_comment_id);
+    if (n.confidence != null && Number.isFinite(Number(n.confidence))) obj.confidence = Number(n.confidence);
     if (n.header && String(n.header).trim()) obj.header = String(n.header);
     if (n.comment) obj.comment = n.comment;
     return obj;
@@ -1008,6 +1033,18 @@
       if (typeof comment !== "string") comment = String(comment);
       var header = item.header || "";
       if (typeof header !== "string") header = String(header);
+      var kind = item.kind == null ? null : String(item.kind);
+      if (kind !== null && kind !== "individual")
+        throw new Error(label + "[" + i + "].kind must be individual");
+      var individual_comment_id = item.individual_comment_id == null ? null : String(item.individual_comment_id).trim();
+      if (item.individual_comment_id != null && !individual_comment_id)
+        throw new Error(label + "[" + i + "].individual_comment_id must be a non-empty string");
+      var confidence = null;
+      if (item.confidence != null) {
+        confidence = Number(item.confidence);
+        if (!Number.isFinite(confidence) || confidence < 0 || confidence > 100)
+          throw new Error(label + "[" + i + "].confidence must be between 0 and 100");
+      }
       var opacity;
       if ("opacity" in item && item.opacity != null)
         opacity = clampOpacity(item.opacity, label + "[" + i + "].opacity");
@@ -1042,6 +1079,9 @@
       notes.push(
         makeNote({
           note_id: i,
+          kind: kind,
+          individual_comment_id: individual_comment_id,
+          confidence: confidence,
           color: color,
           color_mode: color_mode,
           header: header,
@@ -4094,6 +4134,15 @@
       notesHorizontalGap: normalizeNotesHorizontalGap(options.notesHorizontalGap),
       noteConnectorThickness: normalizeNoteConnectorThickness(options.noteConnectorThickness),
       noteFocusHighlighting: options.noteFocusHighlighting === true,
+      noteHeaderOptions: Array.isArray(options.noteHeaderOptions)
+        ? options.noteHeaderOptions.map(String)
+        : null,
+      noteHeaderGroups: normalizeNoteHeaderGroups(options.noteHeaderGroups),
+      noteHeaderDefault: options.noteHeaderDefault == null ? "" : String(options.noteHeaderDefault),
+      noteHeaderRequired: options.noteHeaderRequired === true,
+      noteIndividualOption: options.noteIndividualOption === true,
+      noteIndividualOptionValue: "__individual__",
+      noteUiLocale: options.noteUiLocale === "ru" ? "ru" : "en",
       autoColorNotes: options.autoColorNotes === true,
       showNoteCopyButtons: options.showNoteCopyButtons !== false,
       defaultDownloadSettings: normalizeDefaultDownloadSettingsOption(
@@ -4167,6 +4216,75 @@
       notebookDiffBoot = String((notebookDiffApi && notebookDiffApi.source) || "")
         .replace(/<\/script/gi, "<\\/script");
     }
+    var noteHeaderOptions = Array.isArray(options.noteHeaderOptions)
+      ? options.noteHeaderOptions.map(function (value) { return String(value).trim(); }).filter(Boolean)
+      : null;
+    var noteHeaderGroups = normalizeNoteHeaderGroups(options.noteHeaderGroups);
+    var russianNotes = options.noteUiLocale === "ru";
+    var individualOption = options.noteIndividualOption === true
+      ? '      <option value="__individual__">' + (russianNotes ? "Индивидуальный комментарий…" : "Individual comment…") + "</option>\n"
+      : "";
+    var noteHeaderMarkup = noteHeaderGroups && noteHeaderGroups.length && options.noteIndividualOption === true
+      ? '    <div class="note-classification-fields">\n' +
+        '      <div class="note-classification-cascade">\n' +
+        '        <label id="note-classification-label">' + (russianNotes ? "Задача или комментарий" : "Task or comment") + '</label>\n' +
+        '        <button type="button" id="note-classification-trigger" class="note-classification-trigger" aria-haspopup="menu" aria-expanded="false" aria-labelledby="note-classification-label note-classification-trigger-text"><span id="note-classification-trigger-text" class="note-classification-trigger-text"></span><span class="note-classification-trigger-arrow" aria-hidden="true"></span></button>\n' +
+        '        <div id="note-classification-menu-stack" class="note-classification-menu-stack" hidden>\n' +
+        '          <div id="note-classification-primary-menu" class="note-classification-menu" role="menu" aria-labelledby="note-classification-label"></div>\n' +
+        '          <div id="note-classification-secondary-menu" class="note-classification-menu note-classification-secondary-menu" role="menu" aria-label="' + (russianNotes ? "Критерий или комментарий" : "Criterion or comment") + '" hidden></div>\n' +
+        '        </div>\n' +
+        '      </div>\n' +
+        '      <select id="note-header-group" class="note-classification-native" required aria-hidden="true" tabindex="-1">\n' +
+        noteHeaderGroups.map(function (group) {
+          return '          <option value="' + escapeHtml(group.id) + '">' + escapeHtml(group.name) + "</option>\n";
+        }).join("") +
+        '          <option value="__new_individual__">' + (russianNotes ? "Новый индивидуальный комментарий" : "New individual comment") + '</option>\n' +
+        '          <option value="__individual__">' + (russianNotes ? "Индивидуальный комментарий" : "Individual comment") + '</option>\n' +
+        '      </select>\n' +
+        '      <div id="note-header-field" class="note-classification-field note-classification-native-field" hidden>\n' +
+        '        <label for="note-header">' + (russianNotes ? "Критерий" : "Criterion") + '</label>\n' +
+        '        <select id="note-header"' + (options.noteHeaderRequired === true ? " required" : "") + '>\n' +
+        noteHeaderGroups.map(function (group) {
+          return group.criteria.map(function (value) {
+            return '          <option value="' + escapeHtml(value) + '" data-note-group="' + escapeHtml(group.id) + '">' + escapeHtml(value) + "</option>\n";
+          }).join("");
+        }).join("") +
+        '        </select>\n' +
+        '      </div>\n' +
+        '      <div id="note-individual-group-field" class="note-classification-field note-classification-native-field" hidden>\n' +
+        '        <label for="note-individual-group">' + (russianNotes ? "Комментарий" : "Comment") + '</label>\n' +
+        '        <select id="note-individual-group"></select>\n' +
+        '      </div>\n' +
+        '    </div>\n' +
+        '    <div id="note-individual-fields" class="note-individual-fields note-individual-title-only" hidden>\n' +
+        '      <div class="note-individual-field note-individual-title-field">\n' +
+        '        <label for="note-individual-title" id="note-individual-title-label">' + (russianNotes ? "Название комментария" : "Comment title") + '</label>\n' +
+        '        <input type="text" id="note-individual-title" placeholder="' + (russianNotes ? "Введите название" : "Enter a title") + '" autocomplete="off">\n' +
+        '      </div>\n' +
+        '    </div>\n'
+      : noteHeaderOptions
+      ? '    <label for="note-header">' + (russianNotes ? "Критерий или тип комментария" : "Criterion") + '</label>\n' +
+        '    <select id="note-header"' + (options.noteHeaderRequired === true ? " required" : "") + '>\n' +
+        '      <option value="" disabled>' + (russianNotes ? "Выберите критерий" : "Select a criterion") + '</option>\n' +
+        noteHeaderOptions.map(function (value) {
+          return '      <option value="' + escapeHtml(value) + '">' + escapeHtml(value) + "</option>\n";
+        }).join("") +
+        individualOption +
+        "    </select>\n" +
+        (options.noteIndividualOption === true
+          ? '    <div id="note-individual-fields" class="note-individual-fields" hidden>\n' +
+            '      <div id="note-individual-group-field" class="note-individual-field">\n' +
+            '        <label for="note-individual-group">' + (russianNotes ? "Комментарий" : "Comment") + '</label>\n' +
+            '        <select id="note-individual-group"><option value="__new__">' + (russianNotes ? "Новый" : "New") + '</option></select>\n' +
+            '      </div>\n' +
+            '      <div class="note-individual-field note-individual-title-field">\n' +
+            '        <label for="note-individual-title" id="note-individual-title-label">' + (russianNotes ? "Название комментария" : "Comment title") + '</label>\n' +
+            '        <input type="text" id="note-individual-title" placeholder="' + (russianNotes ? "Введите название" : "Enter a title") + '" autocomplete="off">\n' +
+            '      </div>\n' +
+            '    </div>\n'
+          : "")
+      : '    <label for="note-header">Header (optional)</label>\n' +
+        '    <input type="text" id="note-header" placeholder="Short title shown on the card" autocomplete="off">\n';
     return (
       "<!DOCTYPE html>\n" +
       '<html lang="en">\n' +
@@ -4195,9 +4313,9 @@
       "</h1>\n" +
       '  <div class="toolbar-actions">\n' +
       '    <button type="button" class="primary js-download-html" id="btn-download-html">Download as HTML</button>\n' +
-      '    <button type="button" class="js-download-notes" id="btn-download-notes">Download notes JSON</button>\n' +
+      '    <button type="button" class="js-download-notes" id="btn-download-notes">' + (russianNotes ? "Скачать комментарии JSON" : "Download notes JSON") + '</button>\n' +
       (allowNotes
-        ? '    <button type="button" id="btn-load-notes" title="Replace current notes with a notes JSON file">Load notes</button>\n' +
+        ? '    <button type="button" id="btn-load-notes" title="' + (russianNotes ? "Заменить текущие комментарии из файла JSON" : "Replace current notes with a notes JSON file") + '">' + (russianNotes ? "Загрузить комментарии" : "Load notes") + '</button>\n' +
           '    <input type="file" id="notes-file-input" accept="application/json,.json" hidden>\n'
         : "") +
       "  </div>\n" +
@@ -4209,16 +4327,16 @@
       '<div class="toolbar toolbar-bottom">\n' +
       '  <div class="toolbar-actions">\n' +
       '    <button type="button" class="primary js-download-html">Download as HTML</button>\n' +
-      '    <button type="button" class="js-download-notes">Download notes JSON</button>\n' +
+      '    <button type="button" class="js-download-notes">' + (russianNotes ? "Скачать комментарии JSON" : "Download notes JSON") + '</button>\n' +
       "  </div>\n" +
       "</div>\n" +
-      '<footer class="doc-footer">Generated by ipynb-to-html.js (stdlib) · interactive notes · KaTeX CDN</footer>\n' +
+      '<footer class="doc-footer">' + (russianNotes ? "Создано ipynb-to-html.js (stdlib) · интерактивные комментарии · KaTeX CDN" : "Generated by ipynb-to-html.js (stdlib) · interactive notes · KaTeX CDN") + '</footer>\n' +
       "</div>\n\n" +
       '<div id="sel-bar" class="sel-bar" role="toolbar">\n' +
       '  <span id="sel-bar-count" class="sel-bar-count" hidden></span>\n' +
       '  <div id="sel-bar-actions" class="sel-bar-actions">\n' +
       '    <div class="sel-action">\n' +
-      '      <button type="button" id="btn-make-note">Make a note</button>\n' +
+      '      <button type="button" id="btn-make-note">' + (russianNotes ? "Создать комментарий" : "Make a note") + '</button>\n' +
       '      <button type="button" class="sel-more" id="btn-make-note-more" title="Other anchor types">...</button>\n' +
       '    </div>\n' +
       '    <div class="sel-action">\n' +
@@ -4226,7 +4344,7 @@
       '      <button type="button" class="sel-more" id="btn-select-another-more" title="Other anchor types">...</button>\n' +
       '    </div>\n' +
       '    <div class="sel-action">\n' +
-      '      <button type="button" id="btn-attach-note">Attach to existing note</button>\n' +
+      '      <button type="button" id="btn-attach-note">' + (russianNotes ? "Добавить к комментарию" : "Attach to existing note") + '</button>\n' +
       '      <button type="button" class="sel-more" id="btn-attach-note-more" title="Other anchor types">...</button>\n' +
       '    </div>\n' +
       '  </div>\n' +
@@ -4237,7 +4355,7 @@
       '  <span id="sel-bar-multi-hint" class="sel-bar-multi-hint" hidden>Select other anchors and finish/cancel</span>\n' +
       "</div>\n\n" +
       '<div id="attach-pick-banner" class="attach-pick-banner" role="status" aria-live="polite" hidden>\n' +
-      '  Click a note card to attach the selection · Esc to cancel\n' +
+      '  ' + (russianNotes ? "Выберите карточку комментария · Esc — отмена" : "Click a note card to attach the selection · Esc to cancel") + '\n' +
       "</div>\n\n" +
       '<div id="cell-range-pick-banner" class="attach-pick-banner cell-range-pick-banner" role="status" aria-live="polite" hidden>\n' +
       '  Click the first cell in the range · Esc to cancel\n' +
@@ -4285,20 +4403,20 @@
       '      Next diff →\n' +
       "    </button>\n" +
       "  </div>\n" +
-      '  <div id="note-nav" class="note-nav" role="navigation" aria-label="Notes off screen">\n' +
-      '    <button type="button" id="note-nav-above" disabled title="Jump to the nearest note above the viewport">\n' +
-      '      ↑ <span class="note-nav-count" id="note-nav-above-count">0</span> above\n' +
+      '  <div id="note-nav" class="note-nav" role="navigation" aria-label="' + (russianNotes ? "Комментарии за пределами экрана" : "Notes off screen") + '">\n' +
+      '    <button type="button" id="note-nav-above" disabled title="' + (russianNotes ? "Перейти к ближайшему комментарию выше" : "Jump to the nearest note above the viewport") + '">\n' +
+      '      ↑ <span class="note-nav-count" id="note-nav-above-count">0</span> ' + (russianNotes ? "выше" : "above") + '\n' +
       "    </button>\n" +
-      '    <button type="button" id="note-nav-below" disabled title="Jump to the nearest note below the viewport">\n' +
-      '      ↓ <span class="note-nav-count" id="note-nav-below-count">0</span> below\n' +
+      '    <button type="button" id="note-nav-below" disabled title="' + (russianNotes ? "Перейти к ближайшему комментарию ниже" : "Jump to the nearest note below the viewport") + '">\n' +
+      '      ↓ <span class="note-nav-count" id="note-nav-below-count">0</span> ' + (russianNotes ? "ниже" : "below") + '\n' +
       "    </button>\n" +
       "  </div>\n" +
       "</div>\n\n" +
       '<div id="note-modal" class="modal-backdrop" role="dialog" aria-modal="true">\n' +
       '  <div class="modal note-editor-modal">\n' +
-      '    <h2 id="modal-title">Add note</h2>\n' +
+      '    <h2 id="modal-title">' + (russianNotes ? "Добавить комментарий" : "Add note") + '</h2>\n' +
       '    <div id="note-attach-picked" class="attach-picked-hint" hidden>\n' +
-      '      Attaching to: <strong id="note-attach-picked-label"></strong>\n' +
+      '      ' + (russianNotes ? "Добавление к:" : "Attaching to:") + ' <strong id="note-attach-picked-label"></strong>\n' +
       "    </div>\n" +
       '    <div id="note-placement-row" class="note-placement-row">\n' +
       '      <span class="note-placement-label">Placement</span>\n' +
@@ -4306,24 +4424,23 @@
       '      <label><input type="radio" name="note-placement" id="note-place-above" value="above"> Above this line</label>\n' +
       '      <label><input type="radio" name="note-placement" id="note-place-below" value="below"> Below this line</label>\n' +
       "    </div>\n" +
-      '    <label for="note-header">Header (optional)</label>\n' +
-      '    <input type="text" id="note-header" placeholder="Short title shown on the card" autocomplete="off">\n' +
+      noteHeaderMarkup +
       '    <div class="note-editor" id="note-editor" data-mode="side-by-side">\n' +
       '      <div class="note-editor-toolbar">\n' +
-      '        <span class="note-editor-toolbar-label">Comment</span>\n' +
-      '        <div class="note-editor-mode-switch" role="group" aria-label="Comment editor view">\n' +
-      '          <button type="button" data-note-editor-mode="source" aria-pressed="false">Source</button>\n' +
-      '          <button type="button" data-note-editor-mode="side-by-side" aria-pressed="true">Side by side</button>\n' +
-      '          <button type="button" data-note-editor-mode="preview" aria-pressed="false">Preview</button>\n' +
+      '        <span class="note-editor-toolbar-label">' + (russianNotes ? "Комментарий" : "Comment") + '</span>\n' +
+      '        <div class="note-editor-mode-switch" role="group" aria-label="' + (russianNotes ? "Режим редактора комментария" : "Comment editor view") + '">\n' +
+      '          <button type="button" data-note-editor-mode="source" aria-pressed="false">' + (russianNotes ? "Текст" : "Source") + '</button>\n' +
+      '          <button type="button" data-note-editor-mode="side-by-side" aria-pressed="true">' + (russianNotes ? "Рядом" : "Side by side") + '</button>\n' +
+      '          <button type="button" data-note-editor-mode="preview" aria-pressed="false">' + (russianNotes ? "Предпросмотр" : "Preview") + '</button>\n' +
       "        </div>\n" +
       "      </div>\n" +
       '      <div class="note-editor-panes">\n' +
       '        <div class="note-editor-pane note-editor-source-pane">\n' +
-      '          <label for="note-comment">Your comment (markdown)</label>\n' +
+      '          <label for="note-comment">' + (russianNotes ? "Текст комментария (Markdown)" : "Your comment (markdown)") + '</label>\n' +
       '          <textarea id="note-comment" placeholder="Markdown + KaTeX: `code`, **bold**, $...$ / $$...$$"></textarea>\n' +
       "        </div>\n" +
       '        <div class="note-editor-pane note-editor-preview-pane">\n' +
-      '          <div class="note-editor-pane-label">Preview</div>\n' +
+      '          <div class="note-editor-pane-label">' + (russianNotes ? "Предпросмотр" : "Preview") + '</div>\n' +
       '          <div id="note-comment-preview" class="note-comment-preview note-card-body md-note" aria-live="polite"></div>\n' +
       "        </div>\n" +
       "      </div>\n" +
@@ -4345,16 +4462,16 @@
       "      </div>\n" +
       '      <ul id="note-anchors-list" class="note-anchors-list"></ul>\n' +
       '      <div class="hint" style="margin-top:0.35rem;font-size:0.75rem;color:var(--muted)">\n' +
-      "        Add anchor attaches another location. Reselect replaces one anchor. Unattach removes it; removing the last anchor deletes the note.\n" +
+      "        " + (russianNotes ? "Новая привязка добавляет ещё одно место. Повторный выбор заменяет привязку; удаление последней привязки удаляет комментарий." : "Add anchor attaches another location. Reselect replaces one anchor. Unattach removes it; removing the last anchor deletes the note.") + "\n" +
       "      </div>\n" +
       "    </div>\n" +
       '    <div class="actions">\n' +
-      '      <button type="button" id="modal-delete" class="danger" style="display:none;margin-right:auto">Delete</button>\n' +
-      '      <button type="button" id="modal-paste-note">Paste note</button>\n' +
-      '      <button type="button" id="modal-cancel">Cancel</button>\n' +
-      '      <button type="button" class="primary" id="modal-save">Save</button>\n' +
+      '      <button type="button" id="modal-delete" class="danger" style="display:none;margin-right:auto">' + (russianNotes ? "Удалить" : "Delete") + '</button>\n' +
+      '      <button type="button" id="modal-paste-note">' + (russianNotes ? "Вставить комментарий" : "Paste note") + '</button>\n' +
+      '      <button type="button" id="modal-cancel">' + (russianNotes ? "Отмена" : "Cancel") + '</button>\n' +
+      '      <button type="button" class="primary" id="modal-save">' + (russianNotes ? "Сохранить" : "Save") + '</button>\n' +
       "    </div>\n" +
-      '    <div class="shortcut-hint">Shortcuts: Ctrl/Cmd+V paste note · Ctrl/Cmd+Enter save · Esc cancel · Delete delete note (edit only). Enter saves outside the comment box; Enter in the comment inserts a newline.</div>\n' +
+      '    <div class="shortcut-hint">' + (russianNotes ? "Сочетания клавиш: Ctrl/Cmd+V — вставить комментарий · Ctrl/Cmd+Enter — сохранить · Esc — отмена · Delete — удалить комментарий (при редактировании). Enter сохраняет вне поля текста; в тексте комментария Enter вставляет новую строку." : "Shortcuts: Ctrl/Cmd+V paste note · Ctrl/Cmd+Enter save · Esc cancel · Delete delete note (edit only). Enter saves outside the comment box; Enter in the comment inserts a newline.") + '</div>\n' +
       "  </div>\n" +
       "</div>\n\n" +
       '<script id="ipynb-to-html-bootstrap">\n' +

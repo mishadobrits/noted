@@ -267,10 +267,10 @@ async function makeHtmlSelfContained(html) {
 
   function waitForReadinessImages(images, timeoutMs) {
     const pending = images.map(function (image) {
+      if (image.complete) return Promise.resolve();
       if (typeof image.decode === "function") {
         return image.decode().then(function () {}, function () {});
       }
-      if (image.complete) return Promise.resolve();
       return new Promise(function (resolve) {
         image.addEventListener("load", resolve, { once: true });
         image.addEventListener("error", resolve, { once: true });
@@ -334,30 +334,29 @@ async function makeHtmlSelfContained(html) {
   }
 
   let stopInitialLayoutPin = null;
-  let activeViewportJump = null;
-  let noteGeometryRefreshPending = false;
+  let noteGeometryRefreshPromise = null;
   let noteGeometryObserver = null;
   let noteGeometrySizes = new WeakMap();
 
   function refreshNoteGeometry() {
-    if (noteGeometryRefreshPending) return;
-    noteGeometryRefreshPending = true;
-    readinessFrame(function () {
-      noteGeometryRefreshPending = false;
-      // Output collapsing can change a row's height, so settle it before
-      // measuring between-cell bars, note cards, and their connectors.
-      syncTallOutputs();
-      placeBetweenCellMarkers();
-      layoutNoteCards();
-      if (
-        activeViewportJump &&
-        activeViewportJump.el &&
-        activeViewportJump.el.isConnected &&
-        performance.now() < activeViewportJump.until
-      ) {
-        scrollViewportToElement(activeViewportJump.el);
-      }
+    if (noteGeometryRefreshPromise) return noteGeometryRefreshPromise;
+    noteGeometryRefreshPromise = new Promise(function (resolve, reject) {
+      readinessFrame(function () {
+        try {
+          // Output collapsing can change a row's height, so settle it before
+          // measuring between-cell bars, note cards, and their connectors.
+          syncTallOutputs();
+          placeBetweenCellMarkers();
+          layoutNoteCards();
+          resolve();
+        } catch (error) {
+          reject(error);
+        } finally {
+          noteGeometryRefreshPromise = null;
+        }
+      });
     });
+    return noteGeometryRefreshPromise;
   }
 
   function observeNoteGeometry() {
@@ -404,11 +403,12 @@ async function makeHtmlSelfContained(html) {
     stopInitialLayoutPin = stop;
   }
 
+  function releaseInitialLayoutPin() {
+    if (stopInitialLayoutPin) stopInitialLayoutPin();
+  }
+
   ["wheel", "touchstart", "pointerdown", "mousedown", "keydown"].forEach(function (eventName) {
-    window.addEventListener(eventName, function () {
-      if (stopInitialLayoutPin) stopInitialLayoutPin();
-      activeViewportJump = null;
-    }, { passive: eventName !== "keydown" });
+    window.addEventListener(eventName, releaseInitialLayoutPin, { passive: eventName !== "keydown" });
   });
 
   function settleLifecycle(name, detail) {
@@ -663,6 +663,9 @@ async function makeHtmlSelfContained(html) {
     else if (typeof header !== "string") header = String(header);
     return {
       note_id: noteId != null ? noteId : item.note_id,
+      kind: item.kind === "individual" ? "individual" : null,
+      individual_comment_id: item.individual_comment_id == null ? null : String(item.individual_comment_id),
+      confidence: item.confidence != null && Number.isFinite(Number(item.confidence)) ? Number(item.confidence) : null,
       color: item.color,
       color_mode: item.color_mode === "manual" ? "manual" : (item.color_mode === "auto" ? "auto" : null),
       opacity: opacity,
@@ -1526,6 +1529,16 @@ async function makeHtmlSelfContained(html) {
     return false;
   }
 
+  async function prepareHostHtmlDownload() {
+    if (window.parent === window || !window.parent.NotedFileActions ||
+        typeof window.parent.NotedFileActions.handle !== "function") return false;
+    const result = await window.parent.NotedFileActions.handle({
+      type: "noted:file-action",
+      action: "prepare-html-download"
+    }, window);
+    return !!(result && result.handled === true);
+  }
+
   function openHtmlExportSettings() {
     if (requestHostFileAction("html-settings")) return;
     htmlExportSettings = readHtmlExportSettings();
@@ -1538,6 +1551,7 @@ async function makeHtmlSelfContained(html) {
 
   async function downloadAsHtml() {
     try {
+      if (await prepareHostHtmlDownload()) return;
       // Persist current notes into state before snapshot
       state.notes = notes().map(function (n, i) {
         return normalizeNote(n, n.note_id != null ? n.note_id : i);
@@ -3695,6 +3709,7 @@ async function makeHtmlSelfContained(html) {
           segments.push({
             x1: x1, y1: y1, x2: x2, y2: y2, xRun: xRun, isBetween: isBetween, band: band,
             noteId: String(id),
+            anchorIndex: anchor.getAttribute("data-anchor") || "0",
             opacity: connectorOpacity,
             color: getComputedStyle(card).getPropertyValue("--note-color").trim() || "#888"
           });
@@ -3857,16 +3872,23 @@ async function makeHtmlSelfContained(html) {
         path.setAttribute("d", d);
         path.setAttribute("stroke", seg.color);
         path.setAttribute("stroke-opacity", String(seg.opacity));
+        const hitPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        hitPath.setAttribute("class", "note-connector-hit");
+        hitPath.setAttribute("d", d);
         const lineGroup = document.createElementNS("http://www.w3.org/2000/svg", "g");
         lineGroup.setAttribute("class", "note-connector-group" +
           (seg.isRangeBrace ? " cell-range-brace" : "") +
           (seg.isCollapsedOutputRange ? " collapsed-output-brace" : ""));
         lineGroup.setAttribute("data-note", seg.noteId);
+        lineGroup.setAttribute("data-anchor", seg.anchorIndex);
+        lineGroup.setAttribute("role", "button");
+        lineGroup.setAttribute("tabindex", "0");
+        lineGroup.setAttribute("aria-label", "Go to note anchor " + (Number(seg.anchorIndex) + 1));
         if (seg.isRangeBrace) {
-          lineGroup.setAttribute("data-anchor", seg.anchorIndex);
           lineGroup.style.setProperty("--cell-range-brace-thickness", seg.rangeStrokeWidth + "px");
           lineGroup.style.setProperty("--cell-range-brace-selected-width", (seg.rangeStrokeWidth * 1.6) + "px");
         }
+        lineGroup.appendChild(hitPath);
         lineGroup.appendChild(path);
         svg.appendChild(lineGroup);
       });
@@ -4925,6 +4947,8 @@ async function makeHtmlSelfContained(html) {
     if (!toggle || toggle._tallOutputBound) return;
     toggle._tallOutputBound = true;
     toggle.addEventListener("click", function () {
+      const lockedSlot = collapse.closest && collapse.closest('.deferred-output-slot[data-deferred-output-layout="locked"]');
+      if (lockedSlot) unlockDeferredOutputDimensions(lockedSlot);
       collapse.classList.toggle("is-open");
       collapse.dataset.userToggled = "1";
       updateOutputCollapseToggle(collapse);
@@ -6152,16 +6176,24 @@ async function makeHtmlSelfContained(html) {
       count.textContent = !collecting ? "" : (pendingSelections.length === 1 ? "1 anchor kept" : pendingSelections.length + " anchors kept");
     }
     if (btnMake) {
-      btnMake.textContent = contextMenu ? "Make a note" : (collecting ? "Create the note" : "Make a note");
-      btnMake.title = collecting ? "Use the selected text as the last anchor and create the note" : "Create a note from the selected text";
+      btnMake.textContent = state.noteUiLocale === "ru"
+        ? (collecting ? "Создать комментарий" : "Создать комментарий")
+        : (contextMenu ? "Make a note" : (collecting ? "Create the note" : "Make a note"));
+      btnMake.title = state.noteUiLocale === "ru"
+        ? "Создать комментарий из выбранного текста"
+        : (collecting ? "Use the selected text as the last anchor and create the note" : "Create a note from the selected text");
     }
     if (btnSelectAnother) {
       btnSelectAnother.textContent = collecting ? "Add another anchor" : "Select an anchor";
       btnSelectAnother.title = collecting ? "Keep the selected text as an anchor, then select another. This is not the last anchor." : "Keep the selected text as the first anchor, then select more";
     }
     if (btnAttachSel) {
-      btnAttachSel.textContent = contextMenu ? "Attach to existing note" : (collecting ? "Attach to a note" : "Attach to existing note");
-      btnAttachSel.title = collecting ? "Use the selected text as the last anchor and add them to an existing note" : "Add the selected text to an existing note";
+      btnAttachSel.textContent = state.noteUiLocale === "ru"
+        ? "Добавить к комментарию"
+        : (contextMenu ? "Attach to existing note" : (collecting ? "Attach to a note" : "Attach to existing note"));
+      btnAttachSel.title = state.noteUiLocale === "ru"
+        ? "Добавить выбранный текст к существующему комментарию"
+        : (collecting ? "Use the selected text as the last anchor and add them to an existing note" : "Add the selected text to an existing note");
     }
   }
 
@@ -6206,7 +6238,7 @@ async function makeHtmlSelfContained(html) {
   function useSelectedText(intent) {
     if (!pending) return;
     if (intent === "attach-pick" && !notes().length) {
-      alert("No existing notes to attach to. Make a note first.");
+      alert(noteUiText("No existing notes to attach to. Make a note first.", "Нет комментариев, к которым можно добавить привязку. Сначала создайте комментарий."));
       return;
     }
     if (pending.context_only) {
@@ -6253,7 +6285,7 @@ async function makeHtmlSelfContained(html) {
   function attachExistingFromSelectionMore() {
     if (!pending) return;
     if (!notes().length) {
-      alert("No existing notes to attach to. Make a note first.");
+      alert(noteUiText("No existing notes to attach to. Make a note first.", "Нет комментариев, к которым можно добавить привязку. Сначала создайте комментарий."));
       return;
     }
     openPlacementModal(Object.assign({}, pending, { intent: "attach-pick" }), null);
@@ -6356,7 +6388,19 @@ async function makeHtmlSelfContained(html) {
   const fieldColorMode = document.getElementById("note-color-mode");
   const fieldOpacity = document.getElementById("note-opacity");
   const fieldOpacityVal = document.getElementById("note-opacity-val");
+  const fieldHeaderGroup = document.getElementById("note-header-group");
+  const fieldHeaderField = document.getElementById("note-header-field");
   const fieldHeader = document.getElementById("note-header");
+  const fieldIndividualFields = document.getElementById("note-individual-fields");
+  const fieldIndividualGroupField = document.getElementById("note-individual-group-field");
+  const fieldIndividualGroup = document.getElementById("note-individual-group");
+  const fieldIndividualTitle = document.getElementById("note-individual-title");
+  const fieldIndividualTitleLabel = document.getElementById("note-individual-title-label");
+  const classificationTrigger = document.getElementById("note-classification-trigger");
+  const classificationTriggerText = document.getElementById("note-classification-trigger-text");
+  const classificationMenuStack = document.getElementById("note-classification-menu-stack");
+  const classificationPrimaryMenu = document.getElementById("note-classification-primary-menu");
+  const classificationSecondaryMenu = document.getElementById("note-classification-secondary-menu");
   const fieldComment = document.getElementById("note-comment");
   const noteEditor = document.getElementById("note-editor");
   const noteCommentPreview = document.getElementById("note-comment-preview");
@@ -6368,12 +6412,16 @@ async function makeHtmlSelfContained(html) {
   let attachPickPending = null;
   let modalBaseData = null;
   let modalColorMode = null;
+  const individualOptionValue = state.noteIndividualOptionValue || "__individual__";
+  const individualNewModeValue = "__new_individual__";
+  const individualNewValue = "__new__";
 
   function renderNoteCommentPreview() {
     if (!noteCommentPreview) return;
     const source = fieldComment ? fieldComment.value : "";
     if (!source.trim()) {
-      noteCommentPreview.innerHTML = '<p class="note-comment-preview-empty">Nothing to preview yet.</p>';
+      noteCommentPreview.innerHTML = '<p class="note-comment-preview-empty">' +
+        noteUiText("Nothing to preview yet.", "Пока нечего показывать.") + "</p>";
       return;
     }
     noteCommentPreview.innerHTML = commentMarkdownToHtml(source);
@@ -6400,6 +6448,460 @@ async function makeHtmlSelfContained(html) {
     });
   });
   if (fieldComment) fieldComment.addEventListener("input", renderNoteCommentPreview);
+
+  function noteUiText(english, russian) {
+    return state.noteUiLocale === "ru" ? russian : english;
+  }
+
+  function newIndividualCommentId() {
+    if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") return globalThis.crypto.randomUUID();
+    return "individual-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 12);
+  }
+
+  function availableIndividualComments() {
+    const byId = Object.create(null);
+    const result = [];
+    notes().forEach(function (note) {
+      if (!note || note.kind !== "individual" || note.individual_comment_id == null) return;
+      const id = String(note.individual_comment_id).trim();
+      if (!id) return;
+      if (!byId[id]) {
+        byId[id] = { id: id, title: String(note.header || "").trim() || noteUiText("Untitled", "Без названия"), count: 0 };
+        result.push(byId[id]);
+      }
+      byId[id].count += 1;
+    });
+    return result;
+  }
+
+  function selectedIndividualCommentId() {
+    if (!fieldIndividualGroup || (fieldHeaderGroup && fieldHeaderGroup.value !== individualOptionValue) ||
+        fieldIndividualGroup.value === individualNewValue) return null;
+    return fieldIndividualGroup.value || null;
+  }
+
+  function groupedHeaderOptions() {
+    return Array.isArray(state.noteHeaderGroups) ? state.noteHeaderGroups : [];
+  }
+
+  function headerGroupForCriterion(header) {
+    const text = String(header == null ? "" : header);
+    return groupedHeaderOptions().find(function (group) {
+      return Array.isArray(group.criteria) && group.criteria.some(function (criterion) {
+        return String(criterion) === text;
+      });
+    }) || null;
+  }
+
+  function classificationMenuItem(label) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "note-classification-menu-item";
+    button.setAttribute("role", "menuitem");
+    const text = document.createElement("span");
+    text.className = "note-classification-menu-item-text";
+    text.textContent = String(label || "");
+    button.appendChild(text);
+    return button;
+  }
+
+  function classificationSelectionLabel() {
+    if (!fieldHeaderGroup) return "";
+    const mode = fieldHeaderGroup.value;
+    if (mode === individualNewModeValue) {
+      const title = String(fieldIndividualTitle && fieldIndividualTitle.value || "").trim();
+      return title || noteUiText("New individual comment", "Новый индивидуальный комментарий");
+    }
+    if (mode === individualOptionValue) {
+      const selectedId = selectedIndividualCommentId();
+      const selected = availableIndividualComments().find(function (entry) { return entry.id === selectedId; });
+      const title = String(fieldIndividualTitle && fieldIndividualTitle.value || "").trim() || (selected && selected.title) || "";
+      return title
+        ? noteUiText("Individual comment — ", "Индивидуальный комментарий — ") + title
+        : noteUiText("Individual comment", "Индивидуальный комментарий");
+    }
+    const group = groupedHeaderOptions().find(function (entry) { return String(entry.id) === String(mode); });
+    const criterion = String(fieldHeader && fieldHeader.value || "").trim();
+    return (group ? String(group.name || group.id) : String(mode)) + (criterion ? " — " + criterion : "");
+  }
+
+  function syncClassificationTrigger() {
+    if (!classificationTrigger || !classificationTriggerText) return;
+    const text = classificationSelectionLabel();
+    classificationTriggerText.textContent = text;
+    classificationTrigger.title = text;
+  }
+
+  function setActiveClassificationPrimary(mode) {
+    if (!classificationPrimaryMenu) return;
+    Array.from(classificationPrimaryMenu.querySelectorAll(".note-classification-menu-item")).forEach(function (item) {
+      const active = item.dataset.mode === String(mode);
+      item.classList.toggle("is-active", active);
+      item.setAttribute("aria-expanded", item.classList.contains("has-submenu") ? String(active) : "false");
+    });
+  }
+
+  function renderClassificationSecondaryMenu(mode, focusFirst) {
+    if (!classificationSecondaryMenu) return;
+    classificationSecondaryMenu.replaceChildren();
+    const selectedMode = String(mode || "");
+    let activeValue = "";
+    if (selectedMode === individualOptionValue) {
+      activeValue = String(selectedIndividualCommentId() || "");
+      availableIndividualComments().forEach(function (entry) {
+        const item = classificationMenuItem(entry.title + " (" + entry.count + ")");
+        item.dataset.commentId = entry.id;
+        item.classList.toggle("is-active", entry.id === activeValue);
+        item.addEventListener("click", function () {
+          showGroupedClassification(individualOptionValue, "", entry.id, entry.title);
+          closeClassificationMenu(true);
+        });
+        classificationSecondaryMenu.appendChild(item);
+      });
+    } else {
+      const group = groupedHeaderOptions().find(function (entry) { return String(entry.id) === selectedMode; });
+      activeValue = String(fieldHeader && fieldHeaderGroup && fieldHeaderGroup.value === selectedMode ? fieldHeader.value : "");
+      (group && Array.isArray(group.criteria) ? group.criteria : []).forEach(function (criterion) {
+        const value = String(criterion);
+        const item = classificationMenuItem(value);
+        item.dataset.criterion = value;
+        item.classList.toggle("is-active", value === activeValue);
+        item.addEventListener("click", function () {
+          showGroupedClassification(selectedMode, value, null, "");
+          closeClassificationMenu(true);
+        });
+        classificationSecondaryMenu.appendChild(item);
+      });
+    }
+    const items = Array.from(classificationSecondaryMenu.querySelectorAll(".note-classification-menu-item:not([disabled])"));
+    classificationSecondaryMenu.hidden = items.length === 0;
+    if (focusFirst && items.length) {
+      (items.find(function (item) { return item.classList.contains("is-active"); }) || items[0]).focus();
+    }
+  }
+
+  function previewClassificationMode(mode, focusSecondary) {
+    const selectedMode = String(mode || "");
+    setActiveClassificationPrimary(selectedMode);
+    if (selectedMode === individualNewModeValue) {
+      if (classificationSecondaryMenu) classificationSecondaryMenu.hidden = true;
+      return;
+    }
+    renderClassificationSecondaryMenu(selectedMode, !!focusSecondary);
+  }
+
+  function renderClassificationPrimaryMenu() {
+    if (!classificationPrimaryMenu) return;
+    classificationPrimaryMenu.replaceChildren();
+    const entries = groupedHeaderOptions().map(function (group) {
+      return { mode: String(group.id), label: String(group.name || group.id), submenu: true, disabled: false };
+    });
+    entries.push({
+      mode: individualNewModeValue,
+      label: noteUiText("New individual comment", "Новый индивидуальный комментарий"),
+      submenu: false,
+      disabled: false,
+    });
+    entries.push({
+      mode: individualOptionValue,
+      label: noteUiText("Individual comment", "Индивидуальный комментарий"),
+      submenu: true,
+      disabled: availableIndividualComments().length === 0,
+    });
+    entries.forEach(function (entry) {
+      const item = classificationMenuItem(entry.label);
+      item.dataset.mode = entry.mode;
+      item.disabled = entry.disabled;
+      item.classList.toggle("has-submenu", entry.submenu);
+      if (entry.submenu) item.setAttribute("aria-haspopup", "menu");
+      item.addEventListener("pointerenter", function () {
+        if (item.disabled) {
+          setActiveClassificationPrimary(entry.mode);
+          if (classificationSecondaryMenu) classificationSecondaryMenu.hidden = true;
+        } else previewClassificationMode(entry.mode, false);
+      });
+      item.addEventListener("focus", function () {
+        if (!item.disabled) previewClassificationMode(entry.mode, false);
+      });
+      item.addEventListener("click", function () {
+        if (entry.mode === individualNewModeValue) {
+          showGroupedClassification(individualNewModeValue, "", null, "");
+          closeClassificationMenu(false);
+          if (fieldIndividualTitle) fieldIndividualTitle.focus();
+          return;
+        }
+        previewClassificationMode(entry.mode, true);
+      });
+      classificationPrimaryMenu.appendChild(item);
+    });
+    setActiveClassificationPrimary(fieldHeaderGroup ? fieldHeaderGroup.value : "");
+  }
+
+  function openClassificationMenu(focusPrimary) {
+    if (!classificationTrigger || !classificationMenuStack) return;
+    renderClassificationPrimaryMenu();
+    classificationMenuStack.hidden = false;
+    classificationTrigger.setAttribute("aria-expanded", "true");
+    previewClassificationMode(fieldHeaderGroup ? fieldHeaderGroup.value : "", false);
+    if (focusPrimary) {
+      const items = Array.from(classificationPrimaryMenu.querySelectorAll(".note-classification-menu-item:not([disabled])"));
+      const active = items.find(function (item) { return item.classList.contains("is-active"); });
+      (active || items[0] || classificationTrigger).focus();
+    }
+  }
+
+  function closeClassificationMenu(focusTrigger) {
+    if (!classificationMenuStack || !classificationTrigger) return;
+    classificationMenuStack.hidden = true;
+    if (classificationSecondaryMenu) classificationSecondaryMenu.hidden = true;
+    classificationTrigger.setAttribute("aria-expanded", "false");
+    if (focusTrigger) classificationTrigger.focus();
+  }
+
+  function moveClassificationMenuFocus(menu, direction) {
+    const items = Array.from(menu.querySelectorAll(".note-classification-menu-item:not([disabled])"));
+    if (!items.length) return;
+    const current = items.indexOf(document.activeElement);
+    items[(current + direction + items.length) % items.length].focus();
+  }
+
+  function renderHeaderGroupOptions(selectedValue) {
+    if (!fieldHeaderGroup) return;
+    fieldHeaderGroup.replaceChildren();
+    groupedHeaderOptions().forEach(function (group) {
+      const option = document.createElement("option");
+      option.value = String(group.id);
+      option.textContent = String(group.name || group.id);
+      fieldHeaderGroup.appendChild(option);
+    });
+    const fresh = document.createElement("option");
+    fresh.value = individualNewModeValue;
+    fresh.textContent = noteUiText("New individual comment", "Новый индивидуальный комментарий");
+    fieldHeaderGroup.appendChild(fresh);
+    const existing = document.createElement("option");
+    existing.value = individualOptionValue;
+    existing.textContent = noteUiText("Individual comment", "Индивидуальный комментарий");
+    existing.disabled = availableIndividualComments().length === 0;
+    fieldHeaderGroup.appendChild(existing);
+    fieldHeaderGroup.value = Array.from(fieldHeaderGroup.options).some(function (option) {
+      return option.value === String(selectedValue);
+    }) ? String(selectedValue) : (fieldHeaderGroup.options[0] ? fieldHeaderGroup.options[0].value : individualNewModeValue);
+  }
+
+  function renderIndividualGroupOptions(selectedId) {
+    const groups = availableIndividualComments();
+    if (!fieldIndividualGroup) return groups;
+    fieldIndividualGroup.replaceChildren();
+    if (!fieldHeaderGroup) {
+      const fresh = document.createElement("option");
+      fresh.value = individualNewValue;
+      fresh.textContent = noteUiText("New", "Новый");
+      fieldIndividualGroup.appendChild(fresh);
+    }
+    groups.forEach(function (group) {
+      const option = document.createElement("option");
+      option.value = group.id;
+      option.textContent = group.title + " (" + group.count + ")";
+      fieldIndividualGroup.appendChild(option);
+    });
+    const fallback = fieldHeaderGroup
+      ? (groups[0] ? groups[0].id : "")
+      : individualNewValue;
+    const requested = selectedId == null ? fallback : String(selectedId);
+    fieldIndividualGroup.value = Array.from(fieldIndividualGroup.options).some(function (option) {
+      return option.value === requested;
+    }) ? requested : fallback;
+    return groups;
+  }
+
+  function showGroupedClassification(mode, header, selectedId, title) {
+    if (!fieldHeaderGroup) return;
+    const groups = groupedHeaderOptions();
+    let selectedMode = String(mode || "");
+    if (selectedMode === individualOptionValue && !availableIndividualComments().length) {
+      selectedMode = individualNewModeValue;
+    }
+    renderHeaderGroupOptions(selectedMode);
+    const individual = selectedMode === individualOptionValue || selectedMode === individualNewModeValue;
+    const existing = selectedMode === individualOptionValue;
+    if (fieldHeaderField) fieldHeaderField.hidden = individual;
+    if (fieldIndividualGroupField) fieldIndividualGroupField.hidden = !existing;
+    if (fieldIndividualFields) fieldIndividualFields.hidden = !individual;
+    if (fieldIndividualTitle) fieldIndividualTitle.required = individual;
+    if (!individual) {
+      const group = groups.find(function (entry) { return String(entry.id) === selectedMode; }) || groups[0];
+      const criteria = group && Array.isArray(group.criteria) ? group.criteria.map(String) : [];
+      fieldHeader.replaceChildren();
+      criteria.forEach(function (criterion) {
+        const option = document.createElement("option");
+        option.value = criterion;
+        option.textContent = criterion;
+        fieldHeader.appendChild(option);
+      });
+      const requested = String(header == null ? "" : header);
+      fieldHeader.value = criteria.indexOf(requested) >= 0
+        ? requested
+        : (criteria.indexOf(String(state.noteHeaderDefault || "")) >= 0
+          ? String(state.noteHeaderDefault)
+          : (criteria[0] || ""));
+      fieldIndividualTitle.value = "";
+      syncClassificationTrigger();
+      return;
+    }
+    const comments = renderIndividualGroupOptions(selectedId);
+    const selected = existing ? comments.find(function (entry) {
+      return entry.id === selectedIndividualCommentId();
+    }) : null;
+    fieldIndividualTitle.value = title != null && String(title)
+      ? String(title)
+      : (selected ? selected.title : "");
+    syncClassificationTrigger();
+  }
+
+  function setIndividualTitleMode(enabled, title, selectedId) {
+    if (!fieldIndividualTitle) return;
+    if (fieldHeaderGroup) {
+      if (enabled) {
+        showGroupedClassification(selectedId == null ? individualNewModeValue : individualOptionValue, "", selectedId, title);
+      } else {
+        fieldIndividualFields.hidden = true;
+        fieldIndividualTitle.required = false;
+        fieldIndividualTitle.value = "";
+      }
+      return;
+    }
+    if (fieldIndividualFields) fieldIndividualFields.hidden = !enabled;
+    fieldIndividualTitle.required = !!enabled;
+    if (fieldIndividualTitleLabel) fieldIndividualTitleLabel.hidden = false;
+    const groups = enabled ? availableIndividualComments() : [];
+    if (fieldIndividualFields) fieldIndividualFields.classList.toggle("has-groups", groups.length > 0);
+    renderIndividualGroupOptions(selectedId);
+    if (enabled && title != null) fieldIndividualTitle.value = String(title);
+    if (!enabled) fieldIndividualTitle.value = "";
+  }
+
+  function individualModeSelected() {
+    if (fieldHeaderGroup) {
+      return fieldHeaderGroup.value === individualOptionValue || fieldHeaderGroup.value === individualNewModeValue;
+    }
+    return !!fieldHeader && fieldHeader.tagName === "SELECT" && fieldHeader.value === individualOptionValue;
+  }
+
+  function setHeaderValue(value) {
+    if (!fieldHeader) return;
+    const text = String(value == null ? "" : value);
+    if (fieldHeaderGroup) {
+      if (text === individualOptionValue || text === individualNewModeValue) {
+        showGroupedClassification(text, "", null, "");
+        return;
+      }
+      const group = headerGroupForCriterion(text) || groupedHeaderOptions()[0];
+      showGroupedClassification(group ? String(group.id) : individualNewModeValue, text, null, "");
+      return;
+    }
+    if (fieldHeader.tagName === "SELECT" && text && !Array.from(fieldHeader.options).some(function (option) {
+      return option.value === text;
+    })) {
+      const option = document.createElement("option");
+      option.value = text;
+      option.textContent = text;
+      fieldHeader.appendChild(option);
+    }
+    fieldHeader.value = text;
+  }
+
+  state.setNoteHeaderDefault = function (value) {
+    state.noteHeaderDefault = String(value == null ? "" : value);
+  };
+  state.setNoteHeaderGroups = function (groups, defaultValue) {
+    const selectedHeader = !individualModeSelected() && fieldHeader ? fieldHeader.value : "";
+    state.noteHeaderGroups = (Array.isArray(groups) ? groups : []).map(function (group) {
+      return {
+        id: String(group.id),
+        name: String(group.name == null ? group.id : group.name),
+        criteria: Array.isArray(group.criteria) ? group.criteria.map(String) : [],
+      };
+    });
+    state.noteHeaderDefault = String(defaultValue == null ? state.noteHeaderDefault || "" : defaultValue);
+    setHeaderValue(selectedHeader || state.noteHeaderDefault);
+  };
+  state.setNoteHeaderOptions = function (values, defaultValue) {
+    if (!fieldHeader || fieldHeader.tagName !== "SELECT") return;
+    const selected = fieldHeader.value;
+    const placeholder = fieldHeader.options[0];
+    fieldHeader.replaceChildren(placeholder);
+    (Array.isArray(values) ? values : []).forEach(function (value) {
+      const text = String(value == null ? "" : value).trim();
+      if (!text || Array.from(fieldHeader.options).some(function (option) { return option.value === text; })) return;
+      const option = document.createElement("option");
+      option.value = text;
+      option.textContent = text;
+      fieldHeader.appendChild(option);
+    });
+    if (state.noteIndividualOption) {
+      const option = document.createElement("option");
+      option.value = individualOptionValue;
+      option.textContent = noteUiText("Individual comment…", "Индивидуальный комментарий…");
+      fieldHeader.appendChild(option);
+    }
+    state.noteHeaderOptions = Array.isArray(values) ? values.map(String) : [];
+    state.noteHeaderDefault = String(defaultValue == null ? state.noteHeaderDefault || "" : defaultValue);
+    setHeaderValue(selected);
+  };
+  if (fieldHeaderGroup) fieldHeaderGroup.addEventListener("change", function () {
+    const mode = fieldHeaderGroup.value;
+    const currentHeader = fieldHeader ? fieldHeader.value : "";
+    showGroupedClassification(mode, currentHeader, null, "");
+    if (classificationTrigger) classificationTrigger.focus();
+    else if (mode === individualNewModeValue) fieldIndividualTitle.focus();
+    else if (mode === individualOptionValue) fieldIndividualGroup.focus();
+    else fieldHeader.focus();
+  });
+  if (classificationTrigger) classificationTrigger.addEventListener("click", function () {
+    if (classificationMenuStack && !classificationMenuStack.hidden) closeClassificationMenu(false);
+    else openClassificationMenu(true);
+  });
+  if (classificationMenuStack) classificationMenuStack.addEventListener("keydown", function (event) {
+    const menu = event.target && event.target.closest ? event.target.closest(".note-classification-menu") : null;
+    const item = event.target && event.target.closest ? event.target.closest(".note-classification-menu-item") : null;
+    if (!menu || !item) return;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      moveClassificationMenuFocus(menu, event.key === "ArrowDown" ? 1 : -1);
+    } else if (event.key === "ArrowRight" && menu === classificationPrimaryMenu && item.classList.contains("has-submenu")) {
+      event.preventDefault();
+      previewClassificationMode(item.dataset.mode, true);
+    } else if (event.key === "ArrowLeft" && menu === classificationSecondaryMenu) {
+      event.preventDefault();
+      const active = classificationPrimaryMenu && classificationPrimaryMenu.querySelector(".note-classification-menu-item.is-active");
+      if (active) active.focus();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      closeClassificationMenu(true);
+    } else if (event.key === "Tab") {
+      closeClassificationMenu(false);
+    }
+  });
+  document.addEventListener("pointerdown", function (event) {
+    if (!classificationMenuStack || classificationMenuStack.hidden || !classificationTrigger) return;
+    if (classificationMenuStack.contains(event.target) || classificationTrigger.contains(event.target)) return;
+    closeClassificationMenu(false);
+  });
+  if (!fieldHeaderGroup && fieldHeader && fieldIndividualTitle) fieldHeader.addEventListener("change", function () {
+    setIndividualTitleMode(individualModeSelected(), "", null);
+    if (individualModeSelected()) {
+      if (fieldIndividualGroup && availableIndividualComments().length) fieldIndividualGroup.focus();
+      else fieldIndividualTitle.focus();
+    }
+  });
+  if (fieldIndividualGroup) fieldIndividualGroup.addEventListener("change", function () {
+    const id = selectedIndividualCommentId();
+    const group = availableIndividualComments().find(function (entry) { return entry.id === id; });
+    fieldIndividualTitle.value = group ? group.title : "";
+    fieldIndividualTitle.focus();
+  });
+  if (fieldIndividualTitle) fieldIndividualTitle.addEventListener("input", syncClassificationTrigger);
+  syncClassificationTrigger();
 
   let noteClipboardMessageTimer = null;
   function showNoteClipboardMessage(message, kind) {
@@ -6450,7 +6952,9 @@ async function makeHtmlSelfContained(html) {
   function applyClipboardNoteToModal(parsed) {
     if (!parsed || !parsed.note) return false;
     const note = parsed.note;
-    if (fieldHeader) fieldHeader.value = note.header || "";
+    const individual = note.kind === "individual" && !!fieldIndividualTitle;
+    setHeaderValue(individual ? individualOptionValue : (note.header || ""));
+    setIndividualTitleMode(individual, individual ? (note.header || "") : "", null);
     if (fieldComment) fieldComment.value = note.comment || "";
     renderNoteCommentPreview();
     if (fieldColor && note.color) fieldColor.value = safeHexColor(note.color);
@@ -6478,6 +6982,7 @@ async function makeHtmlSelfContained(html) {
     const maxId = notes().reduce(function (m, n) { return Math.max(m, Number(n.note_id) || 0); }, -1);
     const restored = restoreClipboardAnchorLocations(parsed.note);
     const note = normalizeNote(Object.assign({}, restored, { note_id: maxId + 1 }), maxId + 1);
+    if (note.kind === "individual") note.individual_comment_id = newIndividualCommentId();
     resolveNotesCellIds([note]);
     const unresolved = (note.anchors || []).filter(function (anchor) { return !clipboardAnchorIsPasteable(anchor); });
     if (unresolved.length) {
@@ -6578,6 +7083,8 @@ async function makeHtmlSelfContained(html) {
       colorMode: modalColorMode,
       opacity: fieldOpacity ? fieldOpacity.value : "1",
       header: fieldHeader ? fieldHeader.value : "",
+      individualCommentId: selectedIndividualCommentId(),
+      individualTitle: fieldIndividualTitle ? fieldIndividualTitle.value : "",
       comment: fieldComment ? fieldComment.value : ""
     };
   }
@@ -6590,7 +7097,8 @@ async function makeHtmlSelfContained(html) {
       fieldOpacity.value = draft.opacity != null ? String(draft.opacity) : "1";
       syncOpacityLabel();
     }
-    if (fieldHeader) fieldHeader.value = draft.header || "";
+    setHeaderValue(draft.header || "");
+    setIndividualTitleMode(draft.header === individualOptionValue, draft.individualTitle || "", draft.individualCommentId);
     if (fieldComment) fieldComment.value = draft.comment || "";
     renderNoteCommentPreview();
   }
@@ -6731,6 +7239,8 @@ async function makeHtmlSelfContained(html) {
     if (fieldColor) fieldColor.disabled = lockMeta;
     if (fieldOpacity) fieldOpacity.disabled = lockMeta;
     if (fieldHeader) fieldHeader.disabled = lockMeta;
+    if (fieldIndividualGroup) fieldIndividualGroup.disabled = lockMeta;
+    if (fieldIndividualTitle) fieldIndividualTitle.disabled = lockMeta;
     if (fieldComment) fieldComment.disabled = lockMeta;
     if (fieldColorAuto) fieldColorAuto.disabled = lockMeta || modalColorMode === "auto";
   }
@@ -6755,7 +7265,9 @@ async function makeHtmlSelfContained(html) {
       fieldOpacity.value = String(noteOpacity(n));
       syncOpacityLabel();
     }
-    if (fieldHeader) fieldHeader.value = n.header || "";
+    const individual = n.kind === "individual";
+    setHeaderValue(individual ? individualOptionValue : (n.header || ""));
+    setIndividualTitleMode(individual, individual ? (n.header || "") : "", individual ? n.individual_comment_id : null);
     fieldComment.value = n.comment || "";
     renderNoteCommentPreview();
   }
@@ -6890,7 +7402,7 @@ async function makeHtmlSelfContained(html) {
   function beginAttachPickMode(info) {
     if (!info) return;
     if (!notes().length) {
-      alert("No existing notes to attach to. Make a note first.");
+      alert(noteUiText("No existing notes to attach to. Make a note first.", "Нет комментариев, к которым можно добавить привязку. Сначала создайте комментарий."));
       return;
     }
     attachPickActive = true;
@@ -6899,9 +7411,9 @@ async function makeHtmlSelfContained(html) {
     document.body.classList.add("attach-pick-mode");
     if (attachPickBanner) {
       const kept = info.selection_batch && info.selection_batch.length > 1 ? info.selection_batch.length : 1;
-      attachPickBanner.textContent = kept > 1
-        ? "Click a note card to attach " + kept + " anchors · Esc to cancel"
-        : "Click a note card to attach the selection · Esc to cancel";
+      attachPickBanner.textContent = state.noteUiLocale === "ru"
+        ? (kept > 1 ? "Выберите карточку комментария, чтобы добавить " + kept + " привязки · Esc — отмена" : "Выберите карточку комментария · Esc — отмена")
+        : (kept > 1 ? "Click a note card to attach " + kept + " anchors · Esc to cancel" : "Click a note card to attach the selection · Esc to cancel");
       attachPickBanner.hidden = false;
     }
     selBar.classList.remove("open");
@@ -7156,7 +7668,7 @@ async function makeHtmlSelfContained(html) {
       const gap = document.createElement("div");
       gap.className = "between-lines-preview-gap";
       const label = document.createElement("span");
-      label.textContent = "Note anchor";
+      label.textContent = noteUiText("Note anchor", "Привязка комментария");
       gap.appendChild(label);
       codePreview.appendChild(gap);
     }
@@ -7206,8 +7718,8 @@ async function makeHtmlSelfContained(html) {
           : "Reselect anchor";
       }
       else if (placementPending.intent === "queue") title.textContent = "Select an anchor";
-      else if (placementPending.intent === "attach-pick") title.textContent = "Attach to existing note";
-      else title.textContent = "Make a note";
+      else if (placementPending.intent === "attach-pick") title.textContent = noteUiText("Attach to existing note", "Добавить к комментарию");
+      else title.textContent = noteUiText("Make a note", "Создать комментарий");
     }
     if (placementAttachLabel) placementAttachLabel.textContent = note ? noteLabel(note) : "";
     if (attachLine) attachLine.hidden = !note;
@@ -7459,7 +7971,7 @@ async function makeHtmlSelfContained(html) {
     }
     if (intent === "attach" && context.targetId != null) {
       const note = notes().find(function (item) { return item.note_id === context.targetId; });
-      if (!note) { alert("Note no longer exists."); return; }
+      if (!note) { alert(noteUiText("Note no longer exists.", "Комментарий больше не существует.")); return; }
       const norm = normalizeNote(note, note.note_id);
       norm.anchors = norm.anchors.concat([normalizeAnchorToNewNotebook(buildAnchorFromPlacement(anchor, "selection"))]);
       replaceNoteInPlace(note, norm);
@@ -7643,7 +8155,7 @@ async function makeHtmlSelfContained(html) {
     }
     const n = notes().find(function (x) { return x.note_id === placementTargetId; });
     if (!n) {
-      alert("Note no longer exists.");
+      alert(noteUiText("Note no longer exists.", "Комментарий больше не существует."));
       closePlacementModal();
       return;
     }
@@ -7784,7 +8296,9 @@ async function makeHtmlSelfContained(html) {
       actions.appendChild(reselectBtn);
       const unattachBtn = document.createElement("button");
       unattachBtn.type = "button";
-      unattachBtn.textContent = anchors.length <= 1 ? "Unattach (delete note)" : "Unattach";
+      unattachBtn.textContent = state.noteUiLocale === "ru"
+        ? (anchors.length <= 1 ? "Удалить привязку и комментарий" : "Удалить привязку")
+        : (anchors.length <= 1 ? "Unattach (delete note)" : "Unattach");
       unattachBtn.addEventListener("click", function (ev) {
         ev.preventDefault();
         ev.stopPropagation();
@@ -7862,7 +8376,13 @@ async function makeHtmlSelfContained(html) {
       }
       syncOpacityLabel();
     }
-    if (fieldHeader) fieldHeader.value = data.header || "";
+    const editingIndividual = isEdit && data.kind === "individual";
+    setHeaderValue(editingIndividual ? individualOptionValue : (isEdit ? (data.header || "") : (data.header || state.noteHeaderDefault || "")));
+    setIndividualTitleMode(
+      editingIndividual,
+      editingIndividual ? (data.header || "") : "",
+      editingIndividual ? data.individual_comment_id : null
+    );
     fieldComment.value = data.comment || "";
     backdrop.dataset.mode = mode;
     if (isEdit) {
@@ -7904,22 +8424,34 @@ async function makeHtmlSelfContained(html) {
       if (isEdit || lockMode) modeRow.style.display = "none";
       else modeRow.style.display = "flex";
     }
-    document.getElementById("modal-title").textContent =
-      isEdit ? "Edit note"
+    document.getElementById("modal-title").textContent = state.noteUiLocale === "ru"
+      ? (isEdit ? "Редактировать комментарий" : (attachMode ? "Добавить к комментарию" : "Создать комментарий"))
+      : (isEdit ? "Edit note"
         : (attachMode ? "Attach to existing note"
           : (data.context_only ? "Create a note"
             : (selectedPlacement() !== "selection" || data.target === "between_lines" ? "Add between-lines note"
             : (data.target === "note" ? "Add nested note"
               : (data.target === "output" ? "Add output note"
-                : (data.target === "cell_range" ? "Add cell-range note" : "Make a note"))))));
+                : (data.target === "cell_range" ? "Add cell-range note" : "Make a note")))))));
     const delBtn = document.getElementById("modal-delete");
     if (delBtn) delBtn.style.display = isEdit ? "" : "none";
     backdrop.classList.add("open");
     selBar.classList.remove("open");
-    setTimeout(function () { if (fieldHeader && !fieldHeader.disabled) { fieldHeader.focus(); fieldHeader.select(); } }, 0);
+    setTimeout(function () {
+      if (fieldHeaderGroup && fieldHeaderGroup.value === individualNewModeValue && fieldIndividualTitle) {
+        fieldIndividualTitle.focus();
+        if (typeof fieldIndividualTitle.select === "function") fieldIndividualTitle.select();
+      } else if (classificationTrigger) {
+        classificationTrigger.focus();
+      } else if (fieldHeader && !fieldHeader.disabled) {
+        fieldHeader.focus();
+        if (typeof fieldHeader.select === "function") fieldHeader.select();
+      }
+    }, 0);
   }
 
   function closeModal() {
+    closeClassificationMenu(false);
     backdrop.classList.remove("open");
     editId = null;
     focusAnchorIndex = 0;
@@ -8068,10 +8600,35 @@ async function makeHtmlSelfContained(html) {
   }
 
   document.getElementById("modal-save").addEventListener("click", function () {
+    if (!individualModeSelected() && fieldHeader && state.noteHeaderRequired && !String(fieldHeader.value || "").trim()) {
+      alert(noteUiText("Select a criterion.", "Выберите критерий или индивидуальный комментарий."));
+      if (classificationTrigger) {
+        openClassificationMenu(true);
+      } else fieldHeader.focus();
+      return;
+    }
+    if (fieldHeaderGroup && fieldHeaderGroup.value === individualOptionValue && !selectedIndividualCommentId()) {
+      alert(noteUiText("Select an individual comment.", "Выберите индивидуальный комментарий."));
+      if (classificationTrigger) {
+        openClassificationMenu(true);
+        previewClassificationMode(individualOptionValue, true);
+      } else fieldIndividualGroup.focus();
+      return;
+    }
+    if (individualModeSelected() && !String(fieldIndividualTitle && fieldIndividualTitle.value || "").trim()) {
+      alert(noteUiText("Enter a comment title.", "Введите название комментария."));
+      fieldIndividualTitle.focus();
+      return;
+    }
+    const individual = individualModeSelected();
+    const selectedCommentId = individual ? selectedIndividualCommentId() : null;
+    const chosenHeader = individual
+      ? String(fieldIndividualTitle.value || "").trim()
+      : (fieldHeader ? (fieldHeader.value || "") : "");
     if (editId != null) {
       const color = fieldColor.value || DEFAULT_NOTE_COLOR;
       const opacity = fieldOpacity ? noteOpacity({ opacity: fieldOpacity.value }) : 1;
-      const header = fieldHeader ? (fieldHeader.value || "") : "";
+      const header = chosenHeader;
       const comment = fieldComment.value || "";
       const n = notes().find(function (x) { return x.note_id === editId; });
       if (n) {
@@ -8081,7 +8638,19 @@ async function makeHtmlSelfContained(html) {
         norm.opacity = opacity;
         norm.header = header;
         norm.comment = comment;
+        norm.kind = individual ? "individual" : null;
+        norm.individual_comment_id = individual
+          ? (selectedCommentId || newIndividualCommentId())
+          : null;
+        if (!individual) norm.confidence = null;
         replaceNoteInPlace(n, norm);
+        if (individual) {
+          notes().forEach(function (item) {
+            if (item.kind === "individual" && String(item.individual_comment_id || "") === norm.individual_comment_id) {
+              item.header = header;
+            }
+          });
+        }
       }
     } else {
       const builtAnchors = anchorsFromSelectionBatch(modalBaseData, selectedPlacement());
@@ -8106,11 +8675,14 @@ async function makeHtmlSelfContained(html) {
       } else {
         const color = fieldColor.value || DEFAULT_NOTE_COLOR;
         const opacity = fieldOpacity ? noteOpacity({ opacity: fieldOpacity.value }) : 1;
-        const header = fieldHeader ? (fieldHeader.value || "") : "";
+        const header = chosenHeader;
         const comment = fieldComment.value || "";
         const maxId = notes().reduce(function (m, n) { return Math.max(m, n.note_id); }, -1);
         const note = normalizeNote({
           note_id: maxId + 1,
+          kind: individual ? "individual" : null,
+          individual_comment_id: individual ? (selectedCommentId || newIndividualCommentId()) : null,
+          confidence: null,
           color: color,
           color_mode: modalColorMode,
           opacity: opacity,
@@ -8119,6 +8691,13 @@ async function makeHtmlSelfContained(html) {
           anchors: newAnchors
         }, maxId + 1);
         notes().push(note);
+        if (individual && selectedCommentId) {
+          notes().forEach(function (item) {
+            if (item.kind === "individual" && String(item.individual_comment_id || "") === selectedCommentId) {
+              item.header = header;
+            }
+          });
+        }
       }
     }
     closeModal();
@@ -8168,7 +8747,7 @@ async function makeHtmlSelfContained(html) {
   }
 
   function deleteNoteById(id) {
-    if (!confirm("Delete this note?")) return false;
+    if (!confirm(noteUiText("Delete this note?", "Удалить этот комментарий?"))) return false;
     removeNoteById(id);
     return true;
   }
@@ -8180,12 +8759,12 @@ async function makeHtmlSelfContained(html) {
     const anchors = norm.anchors || [];
     if (anchorIndex < 0 || anchorIndex >= anchors.length) return;
     if (anchors.length <= 1) {
-      if (!confirm("Unattaching the last substring deletes this note. Continue?")) return;
+      if (!confirm(noteUiText("Unattaching the last substring deletes this note. Continue?", "Удаление последней привязки удалит комментарий. Продолжить?"))) return;
       closeModal();
       removeNoteById(noteId);
       return;
     }
-    if (!confirm("Unattach this substring from the note?")) return;
+    if (!confirm(noteUiText("Unattach this substring from the note?", "Удалить эту привязку из комментария?"))) return;
     anchors.splice(anchorIndex, 1);
     norm.anchors = anchors;
     replaceNoteInPlace(n, normalizeNote(norm, noteId));
@@ -8243,6 +8822,7 @@ async function makeHtmlSelfContained(html) {
 
   document.body.addEventListener("click", function (ev) {
     if (attachPickActive || cellRangePickActive || gapPickActive) return;
+    if (activateNoteConnector(ev)) return;
     const card = ev.target.closest && ev.target.closest(".note-card[data-note]");
     if (card) {
       selectNote(card.getAttribute("data-note"));
@@ -8257,6 +8837,36 @@ async function makeHtmlSelfContained(html) {
       selectNote(null);
     }
   });
+
+  document.body.addEventListener("keydown", function (ev) {
+    if (ev.key !== "Enter" && ev.key !== " ") return;
+    if (attachPickActive || cellRangePickActive || gapPickActive) return;
+    activateNoteConnector(ev);
+  });
+
+  function activateNoteConnector(ev) {
+    const connector = ev.target.closest &&
+      ev.target.closest(".note-connector-group[data-note][data-anchor]");
+    if (!connector) return false;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const noteId = connector.getAttribute("data-note");
+    selectNote(noteId);
+    jumpToConnectorAnchor(noteId, connector.getAttribute("data-anchor") || "0");
+    return true;
+  }
+
+  function activateNoteConnectorNote(ev) {
+    const connector = ev.target.closest &&
+      ev.target.closest(".note-connector-group[data-note][data-anchor]");
+    if (!connector) return false;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const noteId = connector.getAttribute("data-note");
+    selectNote(noteId);
+    jumpToConnectorNote(noteId);
+    return true;
+  }
 
   function selectionIncludesContextPoint(selection, ev) {
     if (!selection || selection.isCollapsed || !selection.rangeCount) return false;
@@ -8302,6 +8912,7 @@ async function makeHtmlSelfContained(html) {
       return;
     }
     if (modalIsOpen() || placementModalIsOpen()) return;
+    if (activateNoteConnectorNote(ev)) return;
     const contextInfo = contextAnchorInfoFromEvent(ev);
     const insideNotebook = ev.target && ev.target.closest && ev.target.closest(".page");
     if (!contextInfo && !insideNotebook) return;
@@ -8324,15 +8935,18 @@ async function makeHtmlSelfContained(html) {
       }
       return;
     }
-    if (selectionIncludesContextPoint(selection, ev)) {
-      if (!notesLocked) showSelBar(ev);
-      else if (selBar) selBar.classList.remove("open");
-      return;
-    }
+    // An existing highlight owns its context action even when the browser still
+    // has that same text selected (commonly after creating the note). Otherwise
+    // the stale selection reopens note creation instead of editing this note.
     const editTarget = notesLocked ? null : editTargetFromEvent(ev);
     if (editTarget) {
       if (selBar) selBar.classList.remove("open");
       openModal("edit", editTarget.note, { focusAnchor: editTarget.focusAnchor });
+      return;
+    }
+    if (selectionIncludesContextPoint(selection, ev)) {
+      if (!notesLocked) showSelBar(ev);
+      else if (selBar) selBar.classList.remove("open");
       return;
     }
     showContextAnchorMenu(ev, contextInfo, null);
@@ -8391,15 +9005,16 @@ async function makeHtmlSelfContained(html) {
   // ---- Shared viewport jump/count helper (notes nav + diff nav) ----
   function classifyViewportTargets(targets) {
     const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    const middle = vh / 2;
     const above = [];
     const below = [];
     targets.forEach(function (t) {
       const r = t.el.getBoundingClientRect();
-      if (r.bottom <= 0) {
+      if (r.bottom < middle) {
         above.push({ id: t.id, el: t.el, edge: r.bottom, top: r.top });
         return;
       }
-      if (r.top >= vh) {
+      if (r.top > middle) {
         below.push({ id: t.id, el: t.el, edge: r.top, top: r.top });
       }
     });
@@ -8408,9 +9023,8 @@ async function makeHtmlSelfContained(html) {
     return { above: above, below: below };
   }
 
-  function scrollViewportToElement(el) {
-    if (!el) return;
-    const r = el.getBoundingClientRect();
+  function scrollViewportToRect(r) {
+    if (!r) return;
     const vh = window.innerHeight || document.documentElement.clientHeight || 0;
     const y = (window.pageYOffset || document.documentElement.scrollTop || 0) +
       r.top - (vh / 2) + (r.height / 2);
@@ -8420,6 +9034,105 @@ async function makeHtmlSelfContained(html) {
     } catch (e) {
       window.scrollTo(window.pageXOffset || 0, top);
     }
+  }
+
+  function scrollViewportToElement(el) {
+    if (!el) return;
+    scrollViewportToRect(el.getBoundingClientRect());
+  }
+
+  function connectorAnchorMarks(noteId, anchorIndex) {
+    return Array.prototype.slice.call(document.querySelectorAll(
+      'mark.note-hl[data-note="' + CSS.escape(String(noteId)) + '"][data-anchor="' +
+      CSS.escape(String(anchorIndex)) + '"]'
+    ));
+  }
+
+  function renderedAnchorMark(mark) {
+    let node = mark;
+    while (node && node.nodeType === 1) {
+      const cs = getComputedStyle(node);
+      if (cs.display === "none" || cs.visibility === "hidden") return false;
+      node = node.parentElement;
+    }
+    const rect = mark.getBoundingClientRect();
+    return rect.width > 0 || rect.height > 0;
+  }
+
+  function anchorMarksRect(marks) {
+    let top = Infinity;
+    let bottom = -Infinity;
+    (marks || []).forEach(function (mark) {
+      const rects = Array.prototype.slice.call(mark.getClientRects());
+      (rects.length ? rects : [mark.getBoundingClientRect()]).forEach(function (rect) {
+        top = Math.min(top, rect.top);
+        bottom = Math.max(bottom, rect.bottom);
+      });
+    });
+    if (!Number.isFinite(top) || !Number.isFinite(bottom)) return null;
+    return { top: top, bottom: bottom, height: Math.max(0, bottom - top) };
+  }
+
+  function flashConnectorAnchor(marks) {
+    document.querySelectorAll(".note-anchor-nav-flash").forEach(function (mark) {
+      mark.classList.remove("note-anchor-nav-flash");
+    });
+    marks.forEach(function (mark) { mark.classList.add("note-anchor-nav-flash"); });
+    if (viewportFlashTimers["note-anchor-nav-flash"]) {
+      clearTimeout(viewportFlashTimers["note-anchor-nav-flash"]);
+    }
+    viewportFlashTimers["note-anchor-nav-flash"] = setTimeout(function () {
+      marks.forEach(function (mark) { mark.classList.remove("note-anchor-nav-flash"); });
+    }, 1200);
+  }
+
+  function jumpToConnectorAnchor(noteId, anchorIndex) {
+    const marks = connectorAnchorMarks(noteId, anchorIndex);
+    if (!marks.length) return false;
+    let expandedOutput = false;
+    marks.forEach(function (mark) {
+      const body = mark.closest && mark.closest(".output-collapse-body");
+      const collapse = body && body.parentElement;
+      if (!collapse || !collapse.classList.contains("is-tall") || collapse.classList.contains("is-open")) return;
+      collapse.classList.add("is-open");
+      collapse.dataset.userToggled = "1";
+      updateOutputCollapseToggle(collapse);
+      expandedOutput = true;
+    });
+    function finishJump() {
+      const visibleMarks = connectorAnchorMarks(noteId, anchorIndex).filter(renderedAnchorMark);
+      if (!visibleMarks.length) return;
+      scrollViewportToRect(anchorMarksRect(visibleMarks));
+      flashConnectorAnchor(visibleMarks);
+      if (typeof updateNoteNav === "function") {
+        setTimeout(updateNoteNav, 350);
+        setTimeout(updateNoteNav, 700);
+      }
+    }
+    if (expandedOutput) {
+      refreshNoteGeometry();
+      requestAnimationFrame(function () { requestAnimationFrame(finishJump); });
+    } else {
+      finishJump();
+    }
+    return true;
+  }
+
+  function jumpToConnectorNote(noteId) {
+    const card = document.getElementById("note-comment-" + noteId);
+    if (!card) return false;
+    refreshNoteGeometry();
+    readinessFrame(function () {
+      readinessFrame(function () {
+        const settledCard = document.getElementById("note-comment-" + noteId);
+        if (!settledCard) return;
+        scrollViewportToElement(settledCard);
+        flashViewportTarget(settledCard, "note-nav-flash");
+        setTimeout(updateNoteNav, 350);
+        setTimeout(updateNoteNav, 700);
+      });
+    });
+    return true;
   }
 
   const viewportFlashTimers = Object.create(null);
@@ -8468,11 +9181,16 @@ async function makeHtmlSelfContained(html) {
     if (!hit) return;
     const el = (opts.resolve && opts.resolve(hit.id)) || hit.el;
     if (!el) return;
-    activeViewportJump = { el: el, until: performance.now() + 2000 };
-    scrollViewportToElement(el);
-    flashViewportTarget(el, opts.flashClass);
-    setTimeout(opts.update, 350);
-    setTimeout(opts.update, 700);
+    refreshNoteGeometry();
+    readinessFrame(function () {
+      readinessFrame(function () {
+        if (!el.isConnected) return;
+        scrollViewportToElement(el);
+        flashViewportTarget(el, opts.flashClass);
+        setTimeout(opts.update, 350);
+        setTimeout(opts.update, 700);
+      });
+    });
   }
 
   function wireViewportNavPair(opts) {
@@ -8825,12 +9543,43 @@ async function makeHtmlSelfContained(html) {
     setTimeout(function () { diffNavJumping = false; updateDiffNav(); }, 700);
   }
 
+  function viewportNavigationShortcutBlocked(target) {
+    const element = target && target.nodeType === 1 ? target : target && target.parentElement;
+    if (element && (element.isContentEditable || (element.closest && element.closest(
+      'input, textarea, select, [contenteditable="true"], [contenteditable=""]'
+    )))) return true;
+    return !!document.querySelector(".modal-backdrop.open, dialog[open]");
+  }
+
+  function handleViewportNavigationKey(event) {
+    if (event.defaultPrevented || !event.ctrlKey || event.metaKey || event.altKey) return false;
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return false;
+    if (viewportNavigationShortcutBlocked(event.target)) return false;
+    const direction = event.key === "ArrowUp" ? -1 : 1;
+    if (event.shiftKey) {
+      if (!diffNavTargets().length) return false;
+    } else {
+      const classified = classifyViewportTargets(noteNavTargets());
+      if (!(direction < 0 ? classified.above : classified.below).length) return false;
+    }
+    event.preventDefault();
+    if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
+    else event.stopPropagation();
+    if (event.shiftKey) jumpSequentialDiff(direction);
+    else {
+      updateNoteNav();
+      jumpNoteNav(direction < 0 ? "above" : "below");
+    }
+    return true;
+  }
+
   function wireNoteNav() {
     wireViewportNavPair(noteNavOpts);
     const prev = document.getElementById("diff-nav-prev");
     const next = document.getElementById("diff-nav-next");
     if (prev) prev.addEventListener("click", function () { jumpSequentialDiff(-1); });
     if (next) next.addEventListener("click", function () { jumpSequentialDiff(1); });
+    document.addEventListener("keydown", handleViewportNavigationKey, true);
     let scrollRaf = 0;
     function onScrollOrResize() {
       if (scrollRaf) return;
@@ -8917,11 +9666,18 @@ async function makeHtmlSelfContained(html) {
     return Promise.all(images.map(function (image) {
       // This output has already been scheduled. Its offscreen measurement host never enters the viewport.
       image.loading = "eager";
-      if (typeof image.decode === "function") return image.decode().catch(function () {});
       if (image.complete) return Promise.resolve();
       return new Promise(function (resolve) {
-        image.addEventListener("load", resolve, { once: true });
-        image.addEventListener("error", resolve, { once: true });
+        var settled = false;
+        var timeout = setTimeout(finish, 10000);
+        function finish() {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeout);
+          resolve();
+        }
+        image.addEventListener("load", finish, { once: true });
+        image.addEventListener("error", finish, { once: true });
       });
     }));
   }
@@ -8979,10 +9735,62 @@ async function makeHtmlSelfContained(html) {
     return preparation.promise;
   }
 
-  function measureDeferredOutput(descriptor, payload, requestedWidth) {
+  function measureDeferredOutput(descriptor, payload, requestedWidth, options) {
+    options = options || {};
     return prepareDeferredOutput(descriptor, payload, requestedWidth).then(function (prepared) {
-      return { width: prepared.width, naturalHeight: prepared.naturalHeight };
+      if (!options.displayed) {
+        return { width: prepared.width, naturalHeight: prepared.naturalHeight };
+      }
+      applyDeferredTallPresentation(prepared.host);
+      return twoLayoutFrames().then(function () {
+        const rect = prepared.host.getBoundingClientRect();
+        return {
+          width: prepared.width,
+          naturalHeight: prepared.naturalHeight,
+          displayedHeight: Math.max(1, Math.ceil(rect.height || prepared.host.offsetHeight || prepared.naturalHeight))
+        };
+      });
+    }).then(function (measurement) {
+      if (options.retainPrepared === false) discardDeferredOutputPreparation(descriptor && descriptor.id);
+      return measurement;
+    }, function (error) {
+      if (options.retainPrepared === false) discardDeferredOutputPreparation(descriptor && descriptor.id);
+      throw error;
     });
+  }
+
+  function deferredOutputDimensionsLocked(slot) {
+    return !!(slot && slot.dataset.deferredOutputLayout === "locked");
+  }
+
+  function lockDeferredOutputDimensions(descriptor, dimensions) {
+    const slot = deferredOutputSlot(descriptor && descriptor.id);
+    const width = Math.max(1, Math.ceil(Number(dimensions && dimensions.width) || 0));
+    const height = Math.max(1, Math.ceil(Number(dimensions && dimensions.height) || 0));
+    if (!slot || !(width > 0) || !(height > 0)) return null;
+    slot.dataset.deferredOutputLayout = "locked";
+    slot.style.boxSizing = "border-box";
+    slot.style.width = width + "px";
+    slot.style.minWidth = width + "px";
+    slot.style.maxWidth = width + "px";
+    slot.style.height = height + "px";
+    slot.style.minHeight = height + "px";
+    slot.style.maxHeight = height + "px";
+    slot.style.overflow = "visible";
+    return { width: width, height: height };
+  }
+
+  function unlockDeferredOutputDimensions(descriptorOrSlot) {
+    const slot = descriptorOrSlot && descriptorOrSlot.nodeType === 1
+      ? descriptorOrSlot
+      : deferredOutputSlot(descriptorOrSlot && descriptorOrSlot.id);
+    if (!slot) return null;
+    delete slot.dataset.deferredOutputLayout;
+    ["width", "minWidth", "maxWidth", "height", "minHeight", "maxHeight"].forEach(function (property) {
+      slot.style[property] = "";
+    });
+    slot.style.overflow = "";
+    return slot;
   }
 
   function applyDeferredTallPresentation(slot) {
@@ -9000,8 +9808,10 @@ async function makeHtmlSelfContained(html) {
     collapse.appendChild(toggle);
     collapse.appendChild(body);
     slot.replaceChildren(collapse);
-    slot.style.height = "auto";
-    slot.style.overflow = "visible";
+    if (!deferredOutputDimensionsLocked(slot)) {
+      slot.style.height = "auto";
+      slot.style.overflow = "visible";
+    }
     bindOutputCollapseToggle(collapse);
     syncOutputCollapse(collapse);
     toggle.addEventListener("click", function () {
@@ -9038,6 +9848,12 @@ async function makeHtmlSelfContained(html) {
         setDeferredNotebookOutput(descriptor, payload && payload.output);
         if (state.notes && state.notes.length) applyClientHighlights();
         applyDeferredTallPresentation(slot);
+        if (deferredOutputDimensionsLocked(slot)) {
+          lockDeferredOutputDimensions(descriptor, {
+            width: parseFloat(slot.style.width),
+            height: parseFloat(slot.style.height)
+          });
+        }
         syncTallOutputs();
         placeBetweenCellMarkers();
         layoutNoteCards();
@@ -9097,11 +9913,15 @@ async function makeHtmlSelfContained(html) {
   state.openHtmlExportSettings = openHtmlExportSettings;
   state.getHtmlExportSettings = readHtmlExportSettings;
   state.applyClientHighlights = applyClientHighlights;
+  state.refreshNoteGeometry = refreshNoteGeometry;
+  state.releaseInitialLayoutPin = releaseInitialLayoutPin;
   state.applyDiffFilterPatterns = applyDiffFilterPatterns;
   state.updateNoteNav = updateNoteNav;
   state.updateDiffNav = updateDiffNav;
   state.replaceNotebookWindow = replaceNotebookWindow;
   state.measureDeferredOutput = measureDeferredOutput;
+  state.lockDeferredOutputDimensions = lockDeferredOutputDimensions;
+  state.unlockDeferredOutputDimensions = unlockDeferredOutputDimensions;
   state.hydrateDeferredOutput = hydrateDeferredOutput;
   state.dehydrateDeferredOutput = dehydrateDeferredOutput;
   // Test/verify hooks for math-aware selection mapping

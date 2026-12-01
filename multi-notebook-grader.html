@@ -404,7 +404,7 @@
           <label for="grades-file"><strong>Grades JSON (optional)</strong></label>
           <input type="file" id="grades-file" accept="application/json,.json">
           <button type="button" id="clear-grades-file" hidden>Remove grades file</button>
-          <span class="file-picker-help">Use a file saved with Export grades. Imported grades update matching students and tasks.</span>
+          <span class="file-picker-help">Use a grades JSON or a full session backup. Imported grades update matching students and tasks.</span>
         </div>
       </div>
       <div class="loader-actions">
@@ -419,7 +419,6 @@
     <div class="top-actions" aria-label="File actions">
       <div class="top-actions-panel">
         <button type="button" id="toggle-table-view" aria-pressed="false">Table view</button>
-        <button type="button" id="export-grades">Export grades</button>
         <button type="button" id="change-files">Change files</button>
       </div>
     </div>
@@ -433,6 +432,7 @@
 
   <dialog class="settings-dialog" id="settings-dialog" aria-labelledby="settings-dialog-title"></dialog>
   <input type="file" id="settings-file" accept="application/json,.json" hidden>
+  <input type="file" id="session-file" accept=".json,application/json" hidden>
   <dialog id="grade-dialog">
     <form class="grade-form" id="grade-form" method="dialog">
       <h2>How would you grade this task?</h2>
@@ -494,7 +494,7 @@
       </div>
     </form>
   </dialog>
-  <input type="file" id="context-notebook-file" accept=".ipynb,application/json,application/x-ipynb+json" hidden>
+  <input type="file" id="context-notebook-file" accept=".ipynb" hidden>
   <dialog id="context-notebook-dialog">
     <div class="grade-form">
       <h2>Replace notebook</h2>
@@ -515,8 +515,8 @@
 
   <script src="./export-settings-dialog.js"></script>
   <script src="./html-sanitize.js?v=jupyter-md-1"></script>
-  <script src="./notebook-styles.js?v=structural-latex-css-1"></script>
-  <script src="./notebook-viewer.js?v=note-anchor-settings-1"></script>
+  <script src="./notebook-styles.js?v=note-classification-1"></script>
+  <script src="./notebook-viewer.js?v=note-keyboard-nav-1"></script>
   <script src="./notebook-diff-mode.js?v=standalone-diff-regex-1"></script>
   <script src="./marked.umd.js?v=marked-17.0.6"></script>
   <script src="./marked-bundle.js?v=marked-17.0.6"></script>
@@ -524,10 +524,10 @@
   <script src="./jupyter-remove-math.js?v=jupyter-removemath-1"></script>
   <script src="./latex-diff.js?v=structural-latex-3"></script>
   <script src="./katex/embedded-assets.js?v=inline-srcdoc-1"></script>
-  <script src="./ipynb-to-html.js?v=note-anchor-settings-1"></script>
+  <script src="./ipynb-to-html.js?v=note-classification-1"></script>
   <script src="./notebook-diff.js?v=standalone-diff-regex-1"></script>
   <script src="./multi-notebook-core.js?v=measured-output-4"></script>
   <script src="./multi-notebook-cache.js?v=decoded-neighbors-6"></script>
-  <script src="./multi-notebook-grader.js?v=grader-import-settings-1"></script>
+  <script src="./multi-notebook-grader.js?v=session-backup-1"></script>
 </body>
 </html>

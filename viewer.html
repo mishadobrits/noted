@@ -337,7 +337,7 @@
           <span class="dz-title">Base (old)</span>
           <span class="dz-hint"><code>.ipynb</code></span>
           <span class="dz-file" id="base-label"></span>
-          <input type="file" id="file-base" accept=".ipynb,application/json,application/x-ipynb+json">
+          <input type="file" id="file-base" accept=".ipynb">
         </div>
         <button type="button" class="swap-notebooks" id="btn-swap-notebooks" title="Swap base and head" aria-label="Swap base and head" disabled>
           <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -348,21 +348,21 @@
           <span class="dz-title">Head (new)</span>
           <span class="dz-hint"><code>.ipynb</code></span>
           <span class="dz-file" id="head-label"></span>
-          <input type="file" id="file-head" accept=".ipynb,application/json,application/x-ipynb+json">
+          <input type="file" id="file-head" accept=".ipynb">
         </div>
       </div>
       <div class="drop-zone pair" id="drop-pair" hidden>
         <span class="dz-title">Base and head</span>
         <span class="dz-hint">Two <code>.ipynb</code> files. First is base, second is head.</span>
         <span class="dz-file" id="pair-label"></span>
-        <input type="file" id="file-pair" multiple accept=".ipynb,application/json,application/x-ipynb+json">
+        <input type="file" id="file-pair" multiple accept=".ipynb">
       </div>
       <div class="file-row" id="file-row">
         <div class="drop-zone same" id="drop-same">
           <span class="dz-title">Load notebook</span>
           <span class="dz-hint">Drop a <code>.ipynb</code>, or choose a file.</span>
           <span class="dz-file" id="same-label"></span>
-          <input type="file" id="file-same" accept=".ipynb,application/json,application/x-ipynb+json">
+          <input type="file" id="file-same" accept=".ipynb">
         </div>
         <div class="drop-zone notes" id="drop-notes">
           <span class="dz-title">Load notes</span>
@@ -405,7 +405,7 @@
   </dialog>
   <dialog class="settings-dialog" id="settings-dialog" aria-labelledby="settings-dialog-title"></dialog>
   <input type="file" id="settings-file" accept="application/json,.json" hidden>
-  <input type="file" id="context-notebook-file" accept=".ipynb,application/json,application/x-ipynb+json" hidden>
+  <input type="file" id="context-notebook-file" accept=".ipynb" hidden>
   <dialog class="notebook-upload-dialog" id="notebook-upload-dialog" aria-labelledby="notebook-upload-dialog-title">
     <button type="button" class="dialog-close" data-upload-choice="cancel" aria-label="Close" title="Close (Esc)">×</button>
     <h2 id="notebook-upload-dialog-title">Open notebook</h2>
@@ -424,7 +424,7 @@
   <script src="./export-settings-dialog.js"></script>
   <script src="./html-sanitize.js?v=jupyter-md-1"></script>
   <script src="./notebook-styles.js?v=structural-latex-css-1"></script>
-  <script src="./notebook-viewer.js?v=note-anchor-add-1"></script>
+  <script src="./notebook-viewer.js?v=note-keyboard-nav-1"></script>
   <script src="./notebook-diff-mode.js?v=standalone-diff-regex-1"></script>
   <script src="./marked.umd.js?v=marked-17.0.6"></script>
   <script src="./marked-bundle.js?v=marked-17.0.6"></script>
@@ -903,6 +903,10 @@
   }
 
   function loadNotebook(file, side) {
+    if (!looksLikeNotebook(file)) {
+      setStatus("Only .ipynb notebook files are accepted.", true);
+      return;
+    }
     if (!window.IpynbToHtml || typeof IpynbToHtml.loadNotebookJson !== "function") {
       setStatus("Converter failed to load (is ipynb-to-html.js next to this page?)", true);
       return;
@@ -1144,6 +1148,10 @@
     reader.readAsText(file);
   }
   function loadSameNotebook(file) {
+    if (!looksLikeNotebook(file)) {
+      setStatus("Only .ipynb notebook files are accepted.", true);
+      return;
+    }
     if (!window.IpynbToHtml || typeof IpynbToHtml.loadNotebookJson !== "function") {
       setStatus("Converter failed to load (is ipynb-to-html.js next to this page?)", true);
       return;
@@ -1269,6 +1277,11 @@
   contextNotebookInput.addEventListener("change", function () {
     var file = contextNotebookInput.files && contextNotebookInput.files[0];
     if (!file) return;
+    if (!looksLikeNotebook(file)) {
+      pendingContextNotebook = null;
+      setStatus("Only .ipynb notebook files are accepted.", true);
+      return;
+    }
     var reader = new FileReader();
     reader.onerror = function () { setStatus("Could not read " + file.name + ".", true); };
     reader.onload = function () {

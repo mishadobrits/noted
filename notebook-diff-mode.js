@@ -58,7 +58,7 @@
   buttons.forEach(function(button){button.addEventListener('click',function(){var next=button.getAttribute('data-diff-mode');if(next===mode&&modeStack.length>1)modeStack.pop();else if(next!==mode)modeStack.push(next);apply(modeStack[modeStack.length-1]);});});
   var filtered=document.querySelector('button[data-diff-mode=filtered]');
   if(filtered&&!state.diffHasFilteredVariant){filtered.disabled=true;filtered.title='No diff filters were embedded in this HTML';if(mode==='filtered'){modeStack=['full'];mode='full';}}
-  if(filtered)filtered.addEventListener('contextmenu',function(event){event.preventDefault();if(window.parent!==window)window.parent.postMessage({type:'notebook-diff-open-regex'},'*');else openRegexDialog();});
+  if(filtered)filtered.addEventListener('contextmenu',function(event){event.preventDefault();openRegexDialog();});
   state.setDiffMode=function(next){if(validMode(next)){if(next!==mode)modeStack.push(next);apply(next);}};
   state.refreshDiffMode=function(){apply(mode,false);};
   apply(mode,false);

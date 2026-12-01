@@ -13,6 +13,7 @@
   var notesFileList = document.getElementById("notes-file-list");
   var settingsDialog = document.getElementById("settings-dialog");
   var settingsFileInput = document.getElementById("settings-file");
+  var sessionFileInput = document.getElementById("session-file");
   var loadStatus = document.getElementById("load-status");
   var columnsRoot = document.getElementById("columns");
   var columnsViewport = document.getElementById("columns-viewport");
@@ -187,6 +188,7 @@
     horizontalWheelLockedUntil: 0,
     horizontalWheelNavigated: false,
     warmGeneration: 0,
+    preloadGeneration: 0,
     openGeneration: 0,
     requestedIndex: 0,
     navigationDirection: 1,
@@ -304,13 +306,23 @@
     renderFileList(notesFileList, selectedNotesFiles, "notes file", false);
   }
 
-  function appendSelectedFiles(input, files) {
+  function looksLikeNotebook(file) {
+    return /\.ipynb$/i.test(String(file && file.name || ""));
+  }
+
+  function appendSelectedFiles(input, files, notebooksOnly) {
+    var rejected = [];
     Array.prototype.forEach.call(input.files || [], function (file) {
+      if (notebooksOnly && !looksLikeNotebook(file)) {
+        rejected.push(file.name || "selected file");
+        return;
+      }
       files.push(file);
     });
     // Let the same file be selected again after it has been removed.
     input.value = "";
     renderSelectedFiles();
+    if (rejected.length) setStatus("Only .ipynb notebook files are accepted.", true);
   }
 
   function handleFileListAction(event, kind) {
@@ -348,10 +360,10 @@
   }
 
   studentInput.addEventListener("change", function () {
-    appendSelectedFiles(studentInput, selectedStudentFiles);
+    appendSelectedFiles(studentInput, selectedStudentFiles, true);
   });
   notesInput.addEventListener("change", function () {
-    appendSelectedFiles(notesInput, selectedNotesFiles);
+    appendSelectedFiles(notesInput, selectedNotesFiles, false);
   });
   studentFileList.addEventListener("click", function (event) {
     handleFileListAction(event, "student");
@@ -496,7 +508,7 @@
     var taskRecords = data && (data.taskGrades === undefined ? data.grades : data.taskGrades);
     var notebookRecords = data && (data.notebookGrades === undefined ? [] : data.notebookGrades);
     if (!Array.isArray(taskRecords) || !Array.isArray(notebookRecords)) {
-      throw new Error("Choose a grades JSON file saved with Export grades.");
+      throw new Error("Choose a grades JSON file or a full session backup.");
     }
     if (data.baseNotebook != null && data.baseNotebook !== state.baseName) {
       throw new Error("These grades belong to a different base notebook: " + data.baseNotebook);
@@ -546,6 +558,147 @@
     setTimeout(function () { URL.revokeObjectURL(link.href); link.remove(); }, 0);
   }
 
+  function cloneJson(value) {
+    return JSON.parse(JSON.stringify(value));
+  }
+
+  function currentViewerPosition() {
+    var column = state.columns[state.activeIndex];
+    var coordinate = logicalCoordinate(column) || state.basePosition || {
+      logicalIndex: state.currentLogicalIndex,
+      progress: 0,
+    };
+    return {
+      student: column ? column.name : null,
+      logicalIndex: Number(coordinate.logicalIndex) || 0,
+      progress: Math.max(0, Math.min(1, Number(coordinate.progress) || 0)),
+      currentTask: state.currentTask,
+      viewMode: state.viewMode,
+    };
+  }
+
+  function buildSessionBackup() {
+    return state.columns.reduce(function (promise, column) {
+      return promise.then(function () {
+        return ensureArtifact(column).then(function () {
+          currentColumnNotes(column);
+          if (column.index !== state.activeIndex) releaseHeavyNotebook(column, true);
+        });
+      });
+    }, Promise.resolve()).then(function () {
+      return {
+        format: "multi-notebook-grader-session",
+        version: 1,
+        savedAt: new Date().toISOString(),
+        baseNotebook: state.baseName,
+        submissions: state.submissions.map(function (item) { return item.name; }),
+        taskIds: state.tasks.map(function (task) { return task.id; }),
+        taskGrades: Object.values(state.grades),
+        notebookGrades: Object.values(state.notebookGrades),
+        notes: state.columns.map(function (column) {
+          return { student: column.name, notes: cloneJson(currentColumnNotes(column)) };
+        }),
+        viewer: currentViewerPosition(),
+      };
+    });
+  }
+
+  function downloadSessionBackup() {
+    if (app.hidden || !state.columns.length) return;
+    showToast("Preparing complete session backup…");
+    buildSessionBackup().then(function (backup) {
+      download("multi-notebook-grader-session.json", backup);
+      showToast("Session backup downloaded.");
+    }).catch(function (error) {
+      showToast(error.message);
+    });
+  }
+
+  function validateSessionIdentity(data, label) {
+    if (!data || data.format !== "multi-notebook-grader-session" || data.version !== 1) {
+      throw new Error((label || "File") + " is not a supported grader session backup.");
+    }
+    if (data.baseNotebook !== state.baseName) {
+      throw new Error("This session belongs to a different base notebook: " + data.baseNotebook);
+    }
+    var currentStudents = state.submissions.map(function (item) { return item.name; });
+    var incomingStudents = Array.isArray(data.submissions) ? data.submissions : [];
+    if (currentStudents.length !== incomingStudents.length || currentStudents.some(function (name) {
+      return incomingStudents.indexOf(name) < 0;
+    })) {
+      throw new Error("This session belongs to a different set of student notebooks.");
+    }
+    var taskIds = state.tasks.map(function (task) { return task.id; });
+    if (!Array.isArray(data.taskIds) || taskIds.length !== data.taskIds.length || taskIds.some(function (id, index) {
+      return id !== data.taskIds[index];
+    })) {
+      throw new Error("This session uses different task ranges.");
+    }
+  }
+
+  function sessionNotesByStudent(data, label) {
+    if (!Array.isArray(data.notes)) throw new Error("The session backup has no notes collection.");
+    var notesByStudent = new Map();
+    data.notes.forEach(function (entry) {
+      if (!entry || typeof entry.student !== "string" || notesByStudent.has(entry.student)) {
+        throw new Error("The session backup has invalid student notes.");
+      }
+      notesByStudent.set(entry.student, notesFromLoadedFile(entry.notes, (label || "Session") + ": " + entry.student));
+    });
+    state.columns.forEach(function (column) {
+      if (!notesByStudent.has(column.name)) {
+        throw new Error("The session backup has no notes for " + column.name + ".");
+      }
+    });
+    if (notesByStudent.size !== state.columns.length) {
+      throw new Error("The session backup contains notes for an unknown student notebook.");
+    }
+    return notesByStudent;
+  }
+
+  function applySessionNotes(notesByStudent) {
+    state.columns.forEach(function (column) {
+      column.notes = cloneJson(notesByStudent.get(column.name));
+      var notebookState = column.win && column.win.__IPYNB_TO_HTML__;
+      if (notebookState) {
+        notebookState.notes = cloneJson(column.notes);
+        if (typeof notebookState.applyClientHighlights === "function") notebookState.applyClientHighlights();
+      }
+    });
+  }
+
+  function restoreSessionBackup(data, label) {
+    validateSessionIdentity(data, label);
+    var notesByStudent = sessionNotesByStudent(data, label);
+    importGrades(data);
+    applySessionNotes(notesByStudent);
+    var viewer = data.viewer && typeof data.viewer === "object" ? data.viewer : {};
+    var targetIndex = state.columns.findIndex(function (column) { return column.name === viewer.student; });
+    if (targetIndex < 0) targetIndex = state.activeIndex;
+    var coordinate = {
+      logicalIndex: Number.isFinite(Number(viewer.logicalIndex))
+        ? Math.max(0, Math.round(Number(viewer.logicalIndex)))
+        : state.currentLogicalIndex,
+      progress: Number.isFinite(Number(viewer.progress))
+        ? Math.max(0, Math.min(1, Number(viewer.progress)))
+        : 0,
+    };
+    state.currentLogicalIndex = coordinate.logicalIndex;
+    state.basePosition = coordinate;
+    applyGradeDecoration();
+    updateDashboard();
+    return selectColumn(targetIndex, false).then(function (column) {
+      column = column || state.columns[targetIndex];
+      state.currentLogicalIndex = coordinate.logicalIndex;
+      state.basePosition = coordinate;
+      if (column && column.doc) scrollToLogical(column, coordinate);
+      synchronizeFromSelected();
+      if (Number.isInteger(viewer.currentTask)) setCurrentTask(viewer.currentTask);
+      setViewMode(viewer.viewMode === "table" ? "table" : "notebooks");
+      showToast("Session restored from " + label + ".");
+    });
+  }
+
   function showToast(message) {
     toast.textContent = message;
     toast.hidden = false;
@@ -592,6 +745,8 @@
       loadCancel: null,
       hydrationGeneration: 0,
       hydrationTimer: 0,
+      viewportRevision: 0,
+      noteJumpGeneration: 0,
       hydratedOutputs: new Set(),
       outputPromises: Object.create(null),
       outputHeights: Object.create(null),
@@ -650,14 +805,14 @@
   }
 
   function outputHeightCacheKey(column) {
-    return column.cachePrefix + "|measured-output-heights";
+    return column.cachePrefix + "|measured-output-dimensions";
   }
 
   function ensureOutputHeightCache(column) {
     if (column.outputHeightsLoaded) return Promise.resolve(column.outputHeights);
     if (column.outputHeightsPromise) return column.outputHeightsPromise;
     column.outputHeightsPromise = cache.get(outputHeightCacheKey(column)).then(function (cached) {
-      if (cached && cached.version === 1 && cached.heights && typeof cached.heights === "object") {
+      if (cached && cached.version === 2 && cached.heights && typeof cached.heights === "object") {
         column.outputHeights = cached.heights;
       }
       column.outputHeightsLoaded = true;
@@ -676,9 +831,9 @@
     column.outputHeightsSaveTimer = setTimeout(function () {
       column.outputHeightsSaveTimer = 0;
       cache.put(outputHeightCacheKey(column), {
-        version: 1,
+        version: 2,
         heights: column.outputHeights,
-      }, { notebook: column.identity, kind: "output-heights" }).catch(function () {});
+      }, { notebook: column.identity, kind: "output-dimensions" }).catch(function () {});
     }, 250);
   }
 
@@ -830,7 +985,7 @@
         deferredOutputs: heavyOutputs,
       });
       var artifact = {
-        version: 8,
+        version: 10,
         html: html,
         heavyOutputs: heavyOutputs,
         logicalByCellId: lookups.logicalByCellId,
@@ -869,7 +1024,7 @@
       readSubmissionNotes(column),
     ]).then(function (values) {
       var cached = values[0];
-      if (cached && cached.version === 8 && typeof cached.html === "string" && Array.isArray(cached.heavyOutputs) &&
+      if (cached && cached.version === 10 && typeof cached.html === "string" && Array.isArray(cached.heavyOutputs) &&
           Array.isArray(cached.taskHasRawDiff) && Array.isArray(cached.rawDiffLogicalIndices)) {
         column.artifact = cached;
         column.artifactPromise = null;
@@ -1031,7 +1186,8 @@
       ".grader-downloads{display:flex;flex-wrap:wrap;gap:.45rem;margin:1.2rem 0 0;padding:1rem .35rem;border-top:3px solid #8b9aaa;font:600 12px/1.35 ui-sans-serif,system-ui,sans-serif}",
       ".grader-downloads button{cursor:pointer;border:1px solid #aab4bf;border-radius:5px;padding:.4rem .65rem;background:#fff;color:#263849}",
       ".deferred-output-slot{box-sizing:border-box;min-height:1px;overflow:hidden;border:1px solid #d5dce3;border-radius:4px;background:#f8fafb}",
-      ".deferred-output-slot[data-deferred-output-state=hydrated]{height:auto!important;overflow:visible!important;background:#fff;scrollbar-width:thin}",
+      ".deferred-output-slot[data-deferred-output-state=hydrated]{background:#fff;scrollbar-width:thin}",
+      ".deferred-output-slot[data-deferred-output-layout=locked]{overflow:visible!important}",
       ".deferred-output-placeholder{height:100%;display:flex;align-items:center;justify-content:center;gap:.55rem;padding:1rem;color:#687582;font:600 12px/1.4 ui-sans-serif,system-ui,sans-serif;text-align:center}",
       ".deferred-output-spinner{width:.65rem;height:.65rem;background:#6f879d;border-radius:50%}",
     ].join("\n");
@@ -1235,6 +1391,7 @@
     }, { passive: false, capture: true });
     doc.addEventListener("keydown", handleNavigationKey, true);
     win.addEventListener("scroll", function () {
+      column.viewportRevision += 1;
       if (column.index !== state.activeIndex || state.syncing) return;
       scheduleSync();
       scheduleHydration(column, true);
@@ -1445,6 +1602,7 @@
     toggleTableView.setAttribute("aria-pressed", table ? "true" : "false");
     if (table) {
       state.warmGeneration += 1;
+      state.preloadGeneration += 1;
       state.regionWarmGeneration += 1;
       clearTimeout(state.regionWarmTimer);
       state.regionWarmTimer = 0;
@@ -1474,13 +1632,6 @@
       if (win && typeof win.requestAnimationFrame === "function") win.requestAnimationFrame(function () { resolve(); });
       else setTimeout(resolve, 16);
     });
-  }
-
-  function withTimeout(promise, timeoutMs) {
-    return Promise.race([
-      Promise.resolve(promise).catch(function () { return null; }),
-      new Promise(function (resolve) { setTimeout(function () { resolve(null); }, timeoutMs); }),
-    ]);
   }
 
   function cellSelector(column, cellId) {
@@ -1547,9 +1698,12 @@
       column.host.replaceChildren(iframe);
       return new Promise(function (resolve, reject) {
         var settled = false;
+        var started = false;
+        var poll = 0;
         function finish(value, error) {
           if (settled) return;
           settled = true;
+          clearInterval(poll);
           iframe.removeEventListener("load", onLoad);
           if (column.loadCancel === cancel) column.loadCancel = null;
           column.framePromise = null;
@@ -1573,17 +1727,17 @@
           iframe.remove();
           finish(null);
         }
-        function onLoad() {
-          if (!iframe.isConnected || !iframe.contentWindow.__IPYNB_TO_HTML__) {
-            cancel();
-            return;
-          }
+        function start() {
+          if (settled || started) return;
+          if (!iframe.isConnected) { cancel(); return; }
+          var notebookState = iframe.contentWindow && iframe.contentWindow.__IPYNB_TO_HTML__;
+          if (!notebookState || typeof notebookState.measureDeferredOutput !== "function") return;
+          started = true;
           try { configureFrame(column, cellId); }
           catch (error) { finish(null, error); return; }
-          var notebookState = column.win.__IPYNB_TO_HTML__;
-          var ready = notebookState && notebookState.lifecycle
-            ? withTimeout(notebookState.lifecycle.initialViewReady, 12000)
-            : Promise.resolve();
+          notebookState = column.win.__IPYNB_TO_HTML__;
+          var initialReady = notebookState.lifecycle && notebookState.lifecycle.initialViewReady;
+          var ready = initialReady ? Promise.resolve(initialReady).catch(function () {}) : Promise.resolve();
           scrollToCellId(column, cellId);
           ready.then(function () {
             if (!iframe.isConnected) { cancel(); return null; }
@@ -1594,9 +1748,11 @@
             }
           }, function (error) { finish(null, error); });
         }
+        function onLoad() { start(); }
         column.loadCancel = cancel;
         iframe.addEventListener("load", onLoad);
         iframe.srcdoc = instantiateArtifactHtml(artifact, column, cellId);
+        poll = setInterval(start, 100);
       });
     }).catch(function (error) {
       column.framePromise = null;
@@ -1632,19 +1788,25 @@
 
   function deferredSlotWidth(column, descriptor) {
     var slot = deferredSlot(column, descriptor);
-    return slot ? Math.max(1, slot.clientWidth || slot.getBoundingClientRect().width || 1) : 1;
+    if (!slot) return 1;
+    var parent = slot.parentElement;
+    var available = parent && (parent.clientWidth || parent.getBoundingClientRect().width);
+    return Math.max(1, available || slot.clientWidth || slot.getBoundingClientRect().width || 1);
   }
 
-  function exactOutputHeight(column, descriptor, width) {
+  function exactOutputDimensions(column, descriptor, width) {
     var entry = column.outputHeights[descriptor.id];
-    if (!entry || !(entry.naturalHeight > 0) || !(entry.width > 0)) return null;
+    if (!entry || !(entry.displayedHeight > 0) || !(entry.width > 0)) return null;
     if (Math.abs(entry.width - width) > 2) return null;
-    return Math.max(1, Math.ceil(entry.naturalHeight + 2));
+    return {
+      width: Math.max(1, Math.ceil(entry.width)),
+      height: Math.max(1, Math.ceil(entry.displayedHeight)),
+    };
   }
 
-  function applyMeasuredHeight(column, descriptor, height) {
+  function applyMeasuredDimensions(column, descriptor, dimensions) {
     var slot = deferredSlot(column, descriptor);
-    if (!slot || !(height > 0)) return;
+    if (!slot || !dimensions || !(dimensions.width > 0) || !(dimensions.height > 0)) return;
     var oldHeight = Math.max(1, slot.getBoundingClientRect().height);
     var rect = slot.getBoundingClientRect();
     var preserve = column.index === state.activeIndex && column.iframe &&
@@ -1652,19 +1814,16 @@
     var coordinate = preserve && rect.bottom >= 0 && rect.top <= column.win.innerHeight
       ? logicalCoordinate(column)
       : null;
-    if (slot.dataset.deferredOutputState === "hydrated") {
-      slot.style.height = "auto";
-      slot.style.overflow = "visible";
-      var naturalHeight = Math.max(1, slot.getBoundingClientRect().height);
-      if (!preserve || Math.abs(naturalHeight - oldHeight) < 2) return;
-      if (rect.bottom < 0) scrollElement(column).scrollTop += naturalHeight - oldHeight;
-      else if (coordinate) scrollToLogical(column, coordinate);
-      return;
+    var notebookState = column.win && column.win.__IPYNB_TO_HTML__;
+    if (notebookState && typeof notebookState.lockDeferredOutputDimensions === "function") {
+      notebookState.lockDeferredOutputDimensions(descriptor, dimensions);
+    } else {
+      slot.dataset.deferredOutputLayout = "locked";
+      slot.style.width = Math.ceil(dimensions.width) + "px";
+      slot.style.height = Math.ceil(dimensions.height) + "px";
     }
-    slot.style.height = Math.ceil(height) + "px";
-    slot.style.overflow = "hidden";
-    if (!preserve || Math.abs(height - oldHeight) < 2) return;
-    if (rect.bottom < 0) scrollElement(column).scrollTop += height - oldHeight;
+    if (!preserve || Math.abs(dimensions.height - oldHeight) < 2) return;
+    if (rect.bottom < 0) scrollElement(column).scrollTop += dimensions.height - oldHeight;
     else if (coordinate) scrollToLogical(column, coordinate);
   }
 
@@ -1673,9 +1832,10 @@
     var preserve = column.index === state.activeIndex && column.iframe &&
       column.iframe.style.visibility !== "hidden";
     var coordinate = preserve ? logicalCoordinate(column) : null;
-    column.doc.querySelectorAll('[data-deferred-output-state="hydrated"]').forEach(function (slot) {
-      slot.style.height = "auto";
-      slot.style.overflow = "visible";
+    (column.artifact && column.artifact.heavyOutputs || []).forEach(function (descriptor) {
+      var width = deferredSlotWidth(column, descriptor);
+      var dimensions = exactOutputDimensions(column, descriptor, width);
+      if (dimensions) applyMeasuredDimensions(column, descriptor, dimensions);
     });
     if (coordinate) scrollToLogical(column, coordinate);
   }
@@ -1684,47 +1844,49 @@
     var slot = deferredSlot(column, descriptor);
     if (!slot) return null;
     var height = Math.max(1, Math.ceil(slot.getBoundingClientRect().height));
-    var width = deferredSlotWidth(column, descriptor);
-    column.outputHeights[descriptor.id] = {
-      width: width,
-      naturalHeight: Math.max(1, height - 2),
-    };
-    persistOutputHeights(column);
     return height;
   }
 
   function applyCachedOutputHeights(column) {
     (column.artifact && column.artifact.heavyOutputs || []).forEach(function (descriptor) {
       var width = deferredSlotWidth(column, descriptor);
-      var height = exactOutputHeight(column, descriptor, width);
-      if (height) applyMeasuredHeight(column, descriptor, height);
+      var dimensions = exactOutputDimensions(column, descriptor, width);
+      if (dimensions) applyMeasuredDimensions(column, descriptor, dimensions);
     });
   }
 
-  function measureOutputHeight(column, descriptor) {
+  function measureOutputDimensions(column, descriptor) {
     return ensureOutputHeightCache(column).then(function () {
       var width = deferredSlotWidth(column, descriptor);
-      var cached = exactOutputHeight(column, descriptor, width);
+      var cached = exactOutputDimensions(column, descriptor, width);
       if (cached) {
-        applyMeasuredHeight(column, descriptor, cached);
+        applyMeasuredDimensions(column, descriptor, cached);
         return cached;
       }
       var notebookState = column.win && column.win.__IPYNB_TO_HTML__;
       if (!notebookState || typeof notebookState.measureDeferredOutput !== "function") {
         throw new Error("The notebook output measurer is unavailable.");
       }
-      return notebookState.measureDeferredOutput(descriptor, descriptor, width).then(function (measurement) {
-        if (!measurement || !(measurement.naturalHeight > 0)) {
+      return notebookState.measureDeferredOutput(descriptor, descriptor, width, {
+        displayed: true,
+        retainPrepared: false,
+      }).then(function (measurement) {
+        if (!measurement || !(measurement.displayedHeight > 0)) {
           throw new Error("Could not measure notebook output " + descriptor.id + ".");
         }
+        var slot = deferredSlot(column, descriptor);
+        var computed = slot && column.win.getComputedStyle(slot);
+        var borderHeight = computed
+          ? (parseFloat(computed.borderTopWidth) || 0) + (parseFloat(computed.borderBottomWidth) || 0)
+          : 0;
         column.outputHeights[descriptor.id] = {
           width: measurement.width,
-          naturalHeight: measurement.naturalHeight,
+          displayedHeight: Math.ceil(measurement.displayedHeight + borderHeight),
         };
         persistOutputHeights(column);
-        var height = Math.ceil(measurement.naturalHeight + 2);
-        applyMeasuredHeight(column, descriptor, height);
-        return height;
+        var dimensions = exactOutputDimensions(column, descriptor, measurement.width);
+        applyMeasuredDimensions(column, descriptor, dimensions);
+        return dimensions;
       });
     });
   }
@@ -1734,7 +1896,7 @@
     if (column.outputPromises[descriptor.id]) return column.outputPromises[descriptor.id];
     if (shouldContinue && !shouldContinue()) return Promise.resolve(null);
     var frameDocument = column.doc;
-    var promise = measureOutputHeight(column, descriptor).then(function (height) {
+    var promise = measureOutputDimensions(column, descriptor).then(function (dimensions) {
       if (!column.doc || column.doc !== frameDocument) return null;
       if (shouldContinue && !shouldContinue() && !column.isWarm) return null;
       var notebookState = column.win && column.win.__IPYNB_TO_HTML__;
@@ -1742,16 +1904,10 @@
       return Promise.resolve(notebookState.hydrateDeferredOutput(
         descriptor,
         descriptor,
-        height
+        dimensions.height
       )).then(function (result) {
         if (!column.doc || column.doc !== frameDocument) return null;
-        if (result && result.naturalHeight > 0 && result.width > 0) {
-          column.outputHeights[descriptor.id] = {
-            width: result.width,
-            naturalHeight: result.naturalHeight,
-          };
-          persistOutputHeights(column);
-        }
+        applyMeasuredDimensions(column, descriptor, dimensions);
         column.hydratedOutputs.add(descriptor.id);
         return descriptor;
       });
@@ -1794,10 +1950,14 @@
   function invalidateChangedOutputWidths(column) {
     if (!column || !column.doc || !column.win) return;
     var changed = false;
-    Array.from(column.hydratedOutputs).forEach(function (id) {
-      var descriptor = deferredDescriptor(column, id);
+    (column.artifact && column.artifact.heavyOutputs || []).forEach(function (descriptor) {
+      var id = descriptor.id;
       var entry = column.outputHeights[id];
       if (!descriptor || !entry || Math.abs(entry.width - deferredSlotWidth(column, descriptor)) <= 16) return;
+      var notebookState = column.win && column.win.__IPYNB_TO_HTML__;
+      if (notebookState && typeof notebookState.unlockDeferredOutputDimensions === "function") {
+        notebookState.unlockDeferredOutputDimensions(descriptor);
+      }
       delete column.outputHeights[id];
       changed = true;
     });
@@ -1838,7 +1998,6 @@
         return generation === column.hydrationGeneration && column.index === state.activeIndex;
       }).then(function () {
         if (generation !== column.hydrationGeneration || column.index !== state.activeIndex) return;
-        if (state.basePosition) scrollToLogical(column, state.basePosition);
         scheduleTurn(next.distance === 0);
       }, function () {
         if (generation === column.hydrationGeneration) scheduleTurn(false);
@@ -1868,9 +2027,45 @@
     }).map(function (entry) { return entry.descriptor; });
   }
 
-  function prepareColumnForReveal(column, cellId, coordinate, generation) {
+  function outputsWithNoteAnchors(column) {
+    return (column.artifact && column.artifact.heavyOutputs || []).filter(function (descriptor) {
+      if (String(descriptor && descriptor.html || "").indexOf("data-note=") >= 0) return true;
+      return (column.notes || []).some(function (note) {
+        return (note.anchors || []).some(function (anchor) {
+          return anchor.target === "output" &&
+            String(anchor.cell_id) === String(descriptor.cellId) &&
+            Number(anchor.output_index || 0) === Number(descriptor.outputIndex || 0);
+        });
+      });
+    });
+  }
+
+  function ensureCompleteOutputDimensionCache(column, shouldContinue) {
+    var descriptors = column.artifact && column.artifact.heavyOutputs || [];
+    var nextOutput = 0;
+    function measureNextBatch() {
+      if (shouldContinue && !shouldContinue()) return Promise.resolve(null);
+      var batch = descriptors.slice(nextOutput, nextOutput + 4);
+      nextOutput += batch.length;
+      if (!batch.length) return Promise.resolve();
+      return Promise.all(batch.map(function (descriptor) {
+        return measureOutputDimensions(column, descriptor);
+      })).then(measureNextBatch);
+    }
     return ensureOutputHeightCache(column).then(function () {
+      return measureNextBatch();
+    }).then(function () {
+      if (shouldContinue && !shouldContinue()) return null;
       applyCachedOutputHeights(column);
+      return column;
+    });
+  }
+
+  function prepareColumnForReveal(column, cellId, coordinate, generation) {
+    return ensureCompleteOutputDimensionCache(column, function () {
+      return generation === state.openGeneration;
+    }).then(function () {
+      if (generation !== state.openGeneration) return null;
       positionColumn(column, cellId, coordinate);
       var pass = 0;
       function preparePass() {
@@ -1890,7 +2085,22 @@
           });
         }, Promise.resolve()).then(preparePass);
       }
-      return preparePass();
+      return outputsWithNoteAnchors(column).reduce(function (promise, descriptor) {
+        return promise.then(function () {
+          if (generation !== state.openGeneration) return null;
+          return hydrateOutput(column, descriptor, function () {
+            return generation === state.openGeneration;
+          }).then(function () { positionColumn(column, cellId, coordinate); });
+        });
+      }, Promise.resolve()).then(preparePass).then(function () {
+        if (generation !== state.openGeneration) return null;
+        var notebookState = column.win && column.win.__IPYNB_TO_HTML__;
+        if (notebookState && typeof notebookState.applyClientHighlights === "function") {
+          notebookState.applyClientHighlights();
+        }
+        column.win.dispatchEvent(new column.win.Event("resize"));
+        return nextFrame(column.win).then(function () { return nextFrame(column.win); });
+      }).then(function () { return column; });
     });
   }
 
@@ -1921,8 +2131,12 @@
   }
 
   function precalculateColumnRegion(column, cellId, coordinate, generation) {
-    return prepareDecodedColumnRegion(column, cellId, coordinate, function () {
+    function shouldContinue() {
       return generation === state.warmGeneration && column.isWarm && !!column.doc;
+    }
+    return ensureCompleteOutputDimensionCache(column, shouldContinue).then(function () {
+      if (!shouldContinue()) return null;
+      return prepareDecodedColumnRegion(column, cellId, coordinate, shouldContinue);
     });
   }
 
@@ -2010,7 +2224,7 @@
     }, 220);
   }
 
-  function destroyColumnShell(column, placeholder) {
+  function destroyColumnShell(column, placeholder, retainArtifact) {
     if (!column) return;
     currentColumnNotes(column);
     cancelHydration(column);
@@ -2030,8 +2244,63 @@
       column.host.innerHTML = '<div class="notebook-placeholder">' +
         (placeholder || "Rendered document is cached and will reopen here.") + "</div>";
     }
-    if (column.index !== state.activeIndex) column.artifact = null;
+    if (column.index !== state.activeIndex && !retainArtifact) column.artifact = null;
     releaseHeavyNotebook(column);
+  }
+
+  function preloadIdleTurn() {
+    return new Promise(function (resolve) {
+      if (typeof requestIdleCallback === "function") requestIdleCallback(function () { resolve(); }, { timeout: 500 });
+      else setTimeout(resolve, 50);
+    });
+  }
+
+  function preloadPriorityOrder() {
+    var active = state.activeIndex;
+    var direction = state.navigationDirection < 0 ? -1 : 1;
+    var order = [];
+    function add(index) {
+      if (index >= 0 && index < state.columns.length && index !== active && order.indexOf(index) < 0) order.push(index);
+    }
+    for (var distance = 1; distance < state.columns.length; distance++) {
+      add(active + direction * distance);
+      add(active - direction * distance);
+    }
+    return order;
+  }
+
+  function preloadNotebookColumn(column, generation) {
+    function current() {
+      return generation === state.preloadGeneration && column.index !== state.activeIndex && !column.isWarm;
+    }
+    if (!current()) return Promise.resolve(null);
+    return ensureArtifact(column).then(function (artifact) {
+      if (!current()) return null;
+      var cellId = nearestLogicalCellId(artifact, state.currentLogicalIndex);
+      return ensureLightFrame(column, cellId).then(function () {
+        if (!current()) return null;
+        return ensureCompleteOutputDimensionCache(column, current);
+      }).then(function (prepared) {
+        if (!prepared || !current()) return null;
+        destroyColumnShell(column, "Notebook is prepared and will reopen here.", true);
+        return column;
+      });
+    });
+  }
+
+  function scheduleNotebookPreloading() {
+    var generation = ++state.preloadGeneration;
+    var order = preloadPriorityOrder();
+    order.reduce(function (promise, index) {
+      return promise.then(preloadIdleTurn).then(function () {
+        if (generation !== state.preloadGeneration) return null;
+        var column = state.columns[index];
+        if (!column || column.isWarm || column.index === state.activeIndex) return null;
+        return preloadNotebookColumn(column, generation);
+      });
+    }, Promise.resolve()).catch(function (error) {
+      if (generation === state.preloadGeneration && window.console) console.warn("Notebook preload failed:", error);
+    });
   }
 
   function scheduleWarmNeighborhood() {
@@ -2059,15 +2328,9 @@
     state.columns.forEach(function (column) {
       if (!wanted.has(column.index) && column.iframe) destroyColumnShell(column);
     });
-    function idleTurn() {
-      return new Promise(function (resolve) {
-        if (typeof requestIdleCallback === "function") requestIdleCallback(function () { resolve(); }, { timeout: 500 });
-        else setTimeout(resolve, 50);
-      });
-    }
     order.reduce(function (promise, index) {
       return promise.then(function () {
-        return idleTurn();
+        return preloadIdleTurn();
       }).then(function () {
         if (generation !== state.warmGeneration) return null;
         var column = state.columns[index];
@@ -2089,7 +2352,10 @@
         });
       });
     }, Promise.resolve()).then(function () {
-      if (generation === state.warmGeneration) scheduleWarmOutputSweep(generation);
+      if (generation === state.warmGeneration) {
+        scheduleWarmOutputSweep(generation);
+        scheduleNotebookPreloading();
+      }
     }).catch(function (error) {
       if (generation === state.warmGeneration) showToast(error.message);
     });
@@ -2234,6 +2500,7 @@
       : { logicalIndex: state.currentLogicalIndex, progress: 0 };
     var generation = ++state.openGeneration;
     state.warmGeneration += 1;
+    state.preloadGeneration += 1;
     state.regionWarmGeneration += 1;
     clearTimeout(state.regionWarmTimer);
     state.regionWarmTimer = 0;
@@ -2505,37 +2772,86 @@
   }
 
   function revealNoteInNotebook(column, note, target) {
-    if (!column || !column.doc || !target) return;
+    if (!column || !column.doc || !target) return Promise.resolve(null);
     var noteId = String(note.note_id);
     var anchorIndex = String(target.anchorIndex);
-    var matching = Array.from(column.doc.querySelectorAll("[data-note][data-anchor]")).filter(function (element) {
-      return element.getAttribute("data-note") === noteId && element.getAttribute("data-anchor") === anchorIndex;
-    }).map(function (element) {
-      return { element: element, logicalIndex: elementLogicalIndex(element) };
-    }).filter(function (entry) {
-      return !Number.isFinite(entry.logicalIndex) || entry.logicalIndex >= target.boundary;
-    }).sort(function (a, b) {
-      var left = Number.isFinite(a.logicalIndex) ? Math.abs(a.logicalIndex - target.logicalIndex) : Number.MAX_SAFE_INTEGER;
-      var right = Number.isFinite(b.logicalIndex) ? Math.abs(b.logicalIndex - target.logicalIndex) : Number.MAX_SAFE_INTEGER;
-      return left - right;
-    });
-    var card = column.doc.getElementById("note-comment-" + noteId);
-    var element = matching.length ? matching[0].element : card;
-    if (!element) {
-      var cellId = nearestLogicalCellId(column.artifact, target.logicalIndex);
-      element = cellId && Array.from(column.doc.querySelectorAll("section.cell[data-cell-id]")).find(function (cell) {
-        return cell.getAttribute("data-cell-id") === cellId;
+    var jumpGeneration = ++column.noteJumpGeneration;
+    column.viewportRevision += 1;
+    var notebookState = column.win && column.win.__IPYNB_TO_HTML__;
+    if (notebookState && typeof notebookState.releaseInitialLayoutPin === "function") {
+      notebookState.releaseInitialLayoutPin();
+    }
+
+    function targets() {
+      var matching = Array.from(column.doc.querySelectorAll("[data-note][data-anchor]")).filter(function (element) {
+        return element.getAttribute("data-note") === noteId && element.getAttribute("data-anchor") === anchorIndex;
+      }).map(function (element) {
+        return { element: element, logicalIndex: elementLogicalIndex(element) };
+      }).filter(function (entry) {
+        return !Number.isFinite(entry.logicalIndex) || entry.logicalIndex >= target.boundary;
+      }).sort(function (a, b) {
+        var left = Number.isFinite(a.logicalIndex) ? Math.abs(a.logicalIndex - target.logicalIndex) : Number.MAX_SAFE_INTEGER;
+        var right = Number.isFinite(b.logicalIndex) ? Math.abs(b.logicalIndex - target.logicalIndex) : Number.MAX_SAFE_INTEGER;
+        return left - right;
+      });
+      var card = column.doc.getElementById("note-comment-" + noteId);
+      var element = matching.length ? matching[0].element : card;
+      if (!element) {
+        var cellId = nearestLogicalCellId(column.artifact, target.logicalIndex);
+        element = cellId && Array.from(column.doc.querySelectorAll("section.cell[data-cell-id]")).find(function (cell) {
+          return cell.getAttribute("data-cell-id") === cellId;
+        });
+      }
+      return { element: element, card: card };
+    }
+
+    var initialTargets = targets();
+    if (!initialTargets.element) return Promise.resolve(null);
+    if (initialTargets.card) initialTargets.card.click();
+    var attempts = 0;
+    var stableFrames = 0;
+    var previousSignature = "";
+    function settleTargetGeometry() {
+      if (!column.doc || column.noteJumpGeneration !== jumpGeneration || attempts >= 8 || stableFrames >= 2) {
+        return Promise.resolve();
+      }
+      var currentNotebookState = column.win && column.win.__IPYNB_TO_HTML__;
+      var refreshed = currentNotebookState && typeof currentNotebookState.refreshNoteGeometry === "function"
+        ? currentNotebookState.refreshNoteGeometry()
+        : null;
+      return Promise.resolve(refreshed).then(function () {
+        return nextFrame(column.win);
+      }).then(function () {
+        if (!column.doc || column.noteJumpGeneration !== jumpGeneration) return;
+        var current = targets().element;
+        if (!current || !current.isConnected) return;
+        var rect = current.getBoundingClientRect();
+        var signature = [rect.top, rect.bottom, rect.width, rect.height].map(function (value) {
+          return Math.round(value * 2) / 2;
+        }).join(":");
+        stableFrames = signature && signature === previousSignature ? stableFrames + 1 : 0;
+        previousSignature = signature;
+        attempts += 1;
+        return settleTargetGeometry();
       });
     }
-    if (!element) return;
-    element.scrollIntoView({ block: "center", inline: "nearest" });
-    if (card) card.click();
-    [element, card].forEach(function (item) {
-      if (!item) return;
-      item.classList.add("grader-note-jump");
-      setTimeout(function () { item.classList.remove("grader-note-jump"); }, 1600);
+
+    return settleTargetGeometry().then(function () {
+      if (!column.doc || column.noteJumpGeneration !== jumpGeneration) return null;
+      var current = targets();
+      if (!current.element || !current.element.isConnected) return null;
+      var rect = current.element.getBoundingClientRect();
+      var scroller = scrollElement(column);
+      column.viewportRevision += 1;
+      scroller.scrollTop = Math.max(0, scroller.scrollTop + ((rect.top + rect.bottom) / 2) - (column.win.innerHeight * 0.28));
+      [current.element, current.card].forEach(function (item) {
+        if (!item) return;
+        item.classList.add("grader-note-jump");
+        setTimeout(function () { item.classList.remove("grader-note-jump"); }, 1600);
+      });
+      scheduleSync();
+      return current.element;
     });
-    scheduleSync();
   }
 
   function openNotebookLogicalTarget(column, taskIndex, logicalIndex) {
@@ -2561,9 +2877,9 @@
   }
 
   function showNoteInNotebook(column, note, target, taskIndex) {
-    if (!column || !target) return;
-    openNotebookLogicalTarget(column, taskIndex, target.logicalIndex).then(function (selected) {
-      if (selected) revealNoteInNotebook(selected, note, target);
+    if (!column || !target) return Promise.resolve(null);
+    return openNotebookLogicalTarget(column, taskIndex, target.logicalIndex).then(function (selected) {
+      return selected ? revealNoteInNotebook(selected, note, target) : null;
     }).catch(function (error) { showToast(error.message); });
   }
 
@@ -2801,6 +3117,19 @@
     var ownerDocument = event.target && event.target.ownerDocument;
     var notebookModalOpen = ownerDocument && ownerDocument !== document && ownerDocument.querySelector(".modal-backdrop.open");
     var dialogOpen = gradeDialog.open || matrixCellDialog.open || notebookGradeDialog.open || notebookModalOpen;
+    var sessionShortcut = !event.altKey && event.shiftKey && (event.ctrlKey || event.metaKey) &&
+      (String(event.key).toLowerCase() === "s" || String(event.key).toLowerCase() === "o");
+    if (sessionShortcut && !dialogOpen && !app.hidden) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat) return;
+      if (String(event.key).toLowerCase() === "s") downloadSessionBackup();
+      else {
+        sessionFileInput.value = "";
+        sessionFileInput.click();
+      }
+      return;
+    }
     if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
       if (dialogOpen || isTextEditingTarget(event.target)) return;
       // Consume the key before the horizontally scrollable viewport or a
@@ -2895,6 +3224,7 @@
     }
     var taskDefinitions = contextReplacementTaskDefinitions(nextBase);
     state.warmGeneration += 1;
+    state.preloadGeneration += 1;
     state.openGeneration += 1;
     state.regionWarmGeneration += 1;
     cancelWarmOutputSweep();
@@ -2912,6 +3242,7 @@
     contextNotebookColumn = null;
     contextNotebookDialog.close();
     state.warmGeneration += 1;
+    state.preloadGeneration += 1;
     state.openGeneration += 1;
     state.regionWarmGeneration += 1;
     setStatus("Rebuilding notebooks…", false);
@@ -2922,6 +3253,10 @@
   contextNotebookInput.addEventListener("change", function () {
     var file = contextNotebookInput.files && contextNotebookInput.files[0];
     if (!file) return;
+    if (!looksLikeNotebook(file)) {
+      showToast("Only .ipynb notebook files are accepted.");
+      return;
+    }
     readFile(file).then(function (notebook) {
       if (!notebook || !Array.isArray(notebook.cells)) throw new Error(file.name + " is not a notebook.");
       showContextNotebookDialog(file, notebook);
@@ -2939,6 +3274,11 @@
   window.NotedFileActions = {
     handle: function (message, sourceWindow) {
       if (!message || message.type !== "noted:file-action") return false;
+      if (message.action === "prepare-html-download") {
+        var downloadColumn = state.columns.find(function (column) { return column.win === sourceWindow; });
+        if (!downloadColumn) return false;
+        return downloadFullHtml(downloadColumn).then(function () { return { handled: true }; });
+      }
       if (message.action === "upload-notebook") {
         openContextNotebookPicker(sourceWindow);
         return true;
@@ -2987,7 +3327,7 @@
     }).then(function () {
       alignColumnsToSelected();
       applyGradeDecoration();
-      setStatus("Ready. Nearby notebook shells and decoded outputs continue warming in the background.", false);
+      setStatus("Ready. Nearby notebooks stay mounted while the remaining notebooks finish preparing in the background.", false);
     });
   }
 
@@ -2995,6 +3335,18 @@
   clearGradesFile.addEventListener("click", function () {
     gradesInput.value = "";
     clearGradesFile.hidden = true;
+  });
+
+  sessionFileInput.addEventListener("change", function () {
+    var file = sessionFileInput.files && sessionFileInput.files[0];
+    if (!file) return;
+    readFile(file).then(function (data) {
+      return restoreSessionBackup(data, file.name);
+    }).catch(function (error) {
+      showToast(error.message);
+    }).finally(function () {
+      sessionFileInput.value = "";
+    });
   });
 
   document.getElementById("open-selected").addEventListener("click", function () {
@@ -3005,6 +3357,10 @@
     var notesFiles = selectedNotesFiles.slice();
     if (!baseFile || !studentFiles.length) {
       setStatus("Choose one base notebook and at least one student submission.", true);
+      return;
+    }
+    if (!looksLikeNotebook(baseFile) || studentFiles.some(function (file) { return !looksLikeNotebook(file); })) {
+      setStatus("Only .ipynb notebook files are accepted.", true);
       return;
     }
     if (!taskFile) {
@@ -3053,7 +3409,12 @@
     state.resizeTimer = setTimeout(function () {
       var column = state.columns[state.activeIndex];
       invalidateChangedOutputWidths(column);
-      scheduleHydration(column, true);
+      ensureCompleteOutputDimensionCache(column).then(function () {
+        normalizeHydratedOutputLayouts(column);
+        scheduleHydration(column, true);
+      }).catch(function () {
+        scheduleHydration(column, true);
+      });
     }, 180);
   });
 
@@ -3198,27 +3559,6 @@
     notebookGradeDialog.close();
     state.notebookGradingStudent = null;
   });
-  document.getElementById("export-grades").addEventListener("click", function () {
-    showToast("Preparing all automatic grades…");
-    state.columns.reduce(function (promise, column) {
-      return promise.then(function () {
-        return ensureArtifact(column).then(function () {
-          if (column.index !== state.activeIndex) releaseHeavyNotebook(column, true);
-        });
-      });
-    }, Promise.resolve()).then(function () {
-      download("notebook-grades.json", {
-        baseNotebook: state.baseName,
-        submissions: state.submissions.map(function (item) { return item.name; }),
-        tasks: state.tasks,
-        taskGrades: Object.values(state.grades),
-        grades: Object.values(state.grades),
-        notebookGrades: Object.values(state.notebookGrades),
-      });
-    }).catch(function (error) {
-      showToast(error.message);
-    });
-  });
   document.getElementById("change-files").addEventListener("click", function () {
     if (gradeDialog.open) gradeDialog.close();
     if (matrixCellDialog.open) matrixCellDialog.close();
@@ -3229,6 +3569,7 @@
     state.inspectingTask = null;
     state.inspectingStudent = null;
     state.warmGeneration += 1;
+    state.preloadGeneration += 1;
     state.openGeneration += 1;
     state.regionWarmGeneration += 1;
     clearTimeout(state.regionWarmTimer);

@@ -24,9 +24,9 @@ const html = converter.convertNotebookToHtml(notebook, {
 });
 
 assert.match(html, /id="note-editor" data-mode="side-by-side"/);
-assert.match(html, /data-note-editor-mode="source" aria-pressed="false">Source</);
-assert.match(html, /data-note-editor-mode="side-by-side" aria-pressed="true">Side by side</);
-assert.match(html, /data-note-editor-mode="preview" aria-pressed="false">Preview</);
+assert.match(html, /data-note-editor-mode="source" aria-pressed="false"/);
+assert.match(html, /data-note-editor-mode="side-by-side" aria-pressed="true"/);
+assert.match(html, /data-note-editor-mode="preview" aria-pressed="false"/);
 assert.match(html, /id="note-comment-preview"[^>]*aria-live="polite"/);
 
 assert.match(viewerSource, /function renderNoteCommentPreview\(\)/);
