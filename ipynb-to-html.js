@@ -4295,7 +4295,7 @@
       "  </div>\n" +
       "</div>\n\n" +
       '<div id="note-modal" class="modal-backdrop" role="dialog" aria-modal="true">\n' +
-      '  <div class="modal">\n' +
+      '  <div class="modal note-editor-modal">\n' +
       '    <h2 id="modal-title">Add note</h2>\n' +
       '    <div id="note-attach-picked" class="attach-picked-hint" hidden>\n' +
       '      Attaching to: <strong id="note-attach-picked-label"></strong>\n' +
@@ -4308,8 +4308,26 @@
       "    </div>\n" +
       '    <label for="note-header">Header (optional)</label>\n' +
       '    <input type="text" id="note-header" placeholder="Short title shown on the card" autocomplete="off">\n' +
-      '    <label for="note-comment">Your comment (markdown)</label>\n' +
-      '    <textarea id="note-comment" placeholder="Markdown + KaTeX: `code`, **bold**, $...$ / $$...$$"></textarea>\n' +
+      '    <div class="note-editor" id="note-editor" data-mode="side-by-side">\n' +
+      '      <div class="note-editor-toolbar">\n' +
+      '        <span class="note-editor-toolbar-label">Comment</span>\n' +
+      '        <div class="note-editor-mode-switch" role="group" aria-label="Comment editor view">\n' +
+      '          <button type="button" data-note-editor-mode="source" aria-pressed="false">Source</button>\n' +
+      '          <button type="button" data-note-editor-mode="side-by-side" aria-pressed="true">Side by side</button>\n' +
+      '          <button type="button" data-note-editor-mode="preview" aria-pressed="false">Preview</button>\n' +
+      "        </div>\n" +
+      "      </div>\n" +
+      '      <div class="note-editor-panes">\n' +
+      '        <div class="note-editor-pane note-editor-source-pane">\n' +
+      '          <label for="note-comment">Your comment (markdown)</label>\n' +
+      '          <textarea id="note-comment" placeholder="Markdown + KaTeX: `code`, **bold**, $...$ / $$...$$"></textarea>\n' +
+      "        </div>\n" +
+      '        <div class="note-editor-pane note-editor-preview-pane">\n' +
+      '          <div class="note-editor-pane-label">Preview</div>\n' +
+      '          <div id="note-comment-preview" class="note-comment-preview note-card-body md-note" aria-live="polite"></div>\n' +
+      "        </div>\n" +
+      "      </div>\n" +
+      "    </div>\n" +
       '    <label for="note-color">Color</label>\n' +
       '    <div class="row">\n' +
       '      <input type="color" id="note-color" value="#ffe566">\n' +

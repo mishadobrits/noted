@@ -6358,6 +6358,9 @@ async function makeHtmlSelfContained(html) {
   const fieldOpacityVal = document.getElementById("note-opacity-val");
   const fieldHeader = document.getElementById("note-header");
   const fieldComment = document.getElementById("note-comment");
+  const noteEditor = document.getElementById("note-editor");
+  const noteCommentPreview = document.getElementById("note-comment-preview");
+  const noteEditorModeButtons = Array.prototype.slice.call(document.querySelectorAll("[data-note-editor-mode]"));
   const modalPasteNote = document.getElementById("modal-paste-note");
   let editId = null;
   let attachTargetId = null;
@@ -6365,6 +6368,38 @@ async function makeHtmlSelfContained(html) {
   let attachPickPending = null;
   let modalBaseData = null;
   let modalColorMode = null;
+
+  function renderNoteCommentPreview() {
+    if (!noteCommentPreview) return;
+    const source = fieldComment ? fieldComment.value : "";
+    if (!source.trim()) {
+      noteCommentPreview.innerHTML = '<p class="note-comment-preview-empty">Nothing to preview yet.</p>';
+      return;
+    }
+    noteCommentPreview.innerHTML = commentMarkdownToHtml(source);
+    typesetMath(noteCommentPreview);
+  }
+
+  function setNoteEditorMode(mode, focusSource) {
+    const nextMode = mode === "source" || mode === "preview" ? mode : "side-by-side";
+    if (noteEditor) noteEditor.dataset.mode = nextMode;
+    noteEditorModeButtons.forEach(function (button) {
+      button.setAttribute("aria-pressed", button.getAttribute("data-note-editor-mode") === nextMode ? "true" : "false");
+    });
+    const sourcePane = noteEditor && noteEditor.querySelector(".note-editor-source-pane");
+    const previewPane = noteEditor && noteEditor.querySelector(".note-editor-preview-pane");
+    if (sourcePane) sourcePane.hidden = nextMode === "preview";
+    if (previewPane) previewPane.hidden = nextMode === "source";
+    if (nextMode !== "source") renderNoteCommentPreview();
+    if (focusSource && nextMode !== "preview" && fieldComment && !fieldComment.disabled) fieldComment.focus();
+  }
+
+  noteEditorModeButtons.forEach(function (button) {
+    button.addEventListener("click", function () {
+      setNoteEditorMode(button.getAttribute("data-note-editor-mode"), true);
+    });
+  });
+  if (fieldComment) fieldComment.addEventListener("input", renderNoteCommentPreview);
 
   let noteClipboardMessageTimer = null;
   function showNoteClipboardMessage(message, kind) {
@@ -6417,6 +6452,7 @@ async function makeHtmlSelfContained(html) {
     const note = parsed.note;
     if (fieldHeader) fieldHeader.value = note.header || "";
     if (fieldComment) fieldComment.value = note.comment || "";
+    renderNoteCommentPreview();
     if (fieldColor && note.color) fieldColor.value = safeHexColor(note.color);
     if (note.color_mode === "manual" || note.color_mode === "auto") setModalColorMode(note.color_mode);
     else if (note.color) setModalColorMode("manual");
@@ -6556,6 +6592,7 @@ async function makeHtmlSelfContained(html) {
     }
     if (fieldHeader) fieldHeader.value = draft.header || "";
     if (fieldComment) fieldComment.value = draft.comment || "";
+    renderNoteCommentPreview();
   }
 
   function showAnchorReselectPrompt() {
@@ -6720,6 +6757,7 @@ async function makeHtmlSelfContained(html) {
     }
     if (fieldHeader) fieldHeader.value = n.header || "";
     fieldComment.value = n.comment || "";
+    renderNoteCommentPreview();
   }
 
   function selectedPlacement() {
@@ -7803,6 +7841,7 @@ async function makeHtmlSelfContained(html) {
     const isEdit = mode === "edit";
     const attachMode = !!opts.attachMode;
     const lockMode = !!opts.lockMode;
+    setNoteEditorMode("side-by-side");
     focusAnchorIndex = opts.focusAnchor != null ? opts.focusAnchor : 0;
     if (attachMode && opts.attachNoteId != null) {
       attachTargetId = opts.attachNoteId;
@@ -7856,6 +7895,7 @@ async function makeHtmlSelfContained(html) {
         if (existing) fillMetaFromNote(existing);
       }
     }
+    renderNoteCommentPreview();
     if (modeNew) modeNew.checked = !attachMode;
     if (modeAttach) modeAttach.checked = attachMode;
     setAttachModeUI(attachMode, isEdit);
