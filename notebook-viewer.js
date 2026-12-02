@@ -9600,6 +9600,25 @@ async function makeHtmlSelfContained(html) {
     updateDiffNav();
   }
 
+  function replaceNotes(nextNotes) {
+    if (!Array.isArray(nextNotes)) throw new TypeError("replaceNotes expects an array");
+    state.notes = nextNotes.map(function (note, index) {
+      return normalizeNote(note, note && note.note_id != null ? note.note_id : index);
+    });
+    resolveNotesCellIds(state.notes);
+    recolorAutoNotes();
+    function noteStillExists(noteId) {
+      if (noteId == null) return false;
+      return state.notes.some(function (note) { return String(note.note_id) === String(noteId); });
+    }
+    if (!noteStillExists(selectedNoteId)) selectedNoteId = null;
+    if (!noteStillExists(hoveredNoteId)) hoveredNoteId = null;
+    applyClientHighlights();
+    applySelectedNoteVisuals();
+    updateNoteNav();
+    return state.notes.length;
+  }
+
   function replaceNotebookWindow(entries) {
     entries = Array.isArray(entries) ? entries : [];
     const cells = [];
@@ -9927,6 +9946,7 @@ async function makeHtmlSelfContained(html) {
   state.applyDiffFilterPatterns = applyDiffFilterPatterns;
   state.updateNoteNav = updateNoteNav;
   state.updateDiffNav = updateDiffNav;
+  state.replaceNotes = replaceNotes;
   state.replaceNotebookWindow = replaceNotebookWindow;
   state.measureDeferredOutput = measureDeferredOutput;
   state.lockDeferredOutputDimensions = lockDeferredOutputDimensions;
