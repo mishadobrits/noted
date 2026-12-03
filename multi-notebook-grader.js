@@ -52,6 +52,7 @@
   var draggedStudentTarget = -1;
   var contextNotebookColumn = null;
   var pendingContextNotebook = null;
+  var roomAdapter = null;
   var cache = MultiNotebookCache.create({
     namespace: "matrix-grader-notebooks",
     version: MultiNotebookCache.VERSION,
@@ -296,6 +297,20 @@
       actions.appendChild(fileActionButton("remove", "Remove " + description));
       if (reorderable) row.appendChild(dragHandleButton(file.name));
       row.appendChild(name);
+      if (reorderable && roomAdapter && roomAdapter.adminSetup) {
+        row.classList.add("room-student-row");
+        var studentName = document.createElement("input");
+        studentName.className = "student-name-input";
+        studentName.type = "text";
+        studentName.required = true;
+        studentName.placeholder = "Student name";
+        studentName.setAttribute("aria-label", "Student name for " + file.name);
+        studentName.value = roomAdapter.studentName(file, index);
+        studentName.addEventListener("input", function () {
+          roomAdapter.setStudentName(file, studentName.value);
+        });
+        row.appendChild(studentName);
+      }
       row.appendChild(actions);
       container.appendChild(row);
     });
@@ -476,6 +491,11 @@
 
   function loadGrades() {
     state.storageKey = "multi_notebook_grades::" + notebookIdentity();
+    if (roomAdapter) {
+      state.grades = {};
+      state.notebookGrades = {};
+      return;
+    }
     try {
       var parsed = JSON.parse(localStorage.getItem(state.storageKey) || "{}");
       if (parsed && parsed.version === 2 && parsed.taskGrades && typeof parsed.taskGrades === "object") {
@@ -494,6 +514,10 @@
   }
 
   function persistGrades() {
+    if (roomAdapter) {
+      roomAdapter.syncGrades(roomGradeSnapshot());
+      return;
+    }
     try {
       localStorage.setItem(state.storageKey, JSON.stringify({
         version: 2,
@@ -1121,6 +1145,156 @@
     return column.notes || [];
   }
 
+  function roomColumnNotes(column, supplied) {
+    var notes = supplied;
+    var notebookState = column && column.win && column.win.__IPYNB_TO_HTML__;
+    if (!Array.isArray(notes) && notebookState && typeof notebookState.getNotesWithRuntimeIds === "function") {
+      notes = notebookState.getNotesWithRuntimeIds();
+    }
+    notes = Array.isArray(notes) ? cloneJson(notes) : cloneJson(column && column.notes || []);
+    var runtimeByLocalId = Object.create(null);
+    notes.forEach(function (note, index) {
+      if (!note.runtime_note_id && window.crypto && typeof window.crypto.randomUUID === "function") {
+        note.runtime_note_id = window.crypto.randomUUID();
+      }
+      runtimeByLocalId[String(note.note_id == null ? index : note.note_id)] = note.runtime_note_id;
+    });
+    return notes.map(function (note) {
+      var clean = cloneJson(note);
+      delete clean.note_id;
+      (clean.anchors || []).forEach(function (anchor) {
+        if (anchor && anchor.target === "note") {
+          anchor.parent_runtime_note_id = runtimeByLocalId[String(anchor.parent_note_id)] || anchor.parent_runtime_note_id;
+          delete anchor.parent_note_id;
+        }
+      });
+      return clean;
+    });
+  }
+
+  function roomGradeSnapshot() {
+    var taskGrades = [];
+    var notebookGrades = [];
+    state.submissions.forEach(function (submission, studentIndex) {
+      if (!submission.roomHandle) return;
+      state.tasks.forEach(function (task, taskIndex) {
+        var record = state.grades[gradeKey(taskIndex, studentIndex)];
+        if (!record) return;
+        taskGrades.push({
+          submission_handle: submission.roomHandle,
+          task_id: task.id,
+          grade: {
+            grade: Number(record.grade), comment: String(record.comment || ""),
+            source: record.source || "manual-task", graded_at: record.gradedAt || new Date().toISOString(),
+          },
+        });
+      });
+      var whole = state.notebookGrades[notebookGradeKey(studentIndex)];
+      if (whole) {
+        notebookGrades.push({
+          submission_handle: submission.roomHandle,
+          grade: {
+            grade: Number(whole.grade), maximum: Number(whole.maximum), comment: String(whole.comment || ""),
+            source: "manual-notebook", graded_at: whole.gradedAt || new Date().toISOString(),
+          },
+        });
+      }
+    });
+    return { task_grades: taskGrades, notebook_grades: notebookGrades };
+  }
+
+  function roomNotesFromResources(column, resources) {
+    var notebookState = column.win && column.win.__IPYNB_TO_HTML__;
+    var existing = notebookState && typeof notebookState.getNotesWithRuntimeIds === "function"
+      ? notebookState.getNotesWithRuntimeIds()
+      : (column.notes || []);
+    var localIdByRuntime = Object.create(null);
+    var nextId = 0;
+    (existing || []).forEach(function (note, index) {
+      var localId = Number.isFinite(Number(note.note_id)) ? Number(note.note_id) : index;
+      if (note.runtime_note_id) localIdByRuntime[String(note.runtime_note_id)] = localId;
+      nextId = Math.max(nextId, localId + 1);
+    });
+    resources.forEach(function (resource) {
+      if (!Object.prototype.hasOwnProperty.call(localIdByRuntime, resource.id)) {
+        localIdByRuntime[resource.id] = nextId++;
+      }
+    });
+    var runtimeIds = [];
+    var notes = resources.map(function (resource) {
+      var note = cloneJson(resource.note || {});
+      note.note_id = localIdByRuntime[resource.id];
+      runtimeIds.push(resource.id);
+      delete note.runtime_note_id;
+      (note.anchors || []).forEach(function (anchor) {
+        if (anchor && anchor.target === "note") {
+          anchor.parent_note_id = localIdByRuntime[String(anchor.parent_runtime_note_id)];
+          delete anchor.parent_runtime_note_id;
+        }
+      });
+      return note;
+    });
+    return { notes: notes, runtimeIds: runtimeIds };
+  }
+
+  function applyRoomWorkspace(workspace, force) {
+    if (!roomAdapter || !workspace) return { deferred: false };
+    var deferred = false;
+    state.columns.forEach(function (column) {
+      var handle = column.submission.roomHandle;
+      var resources = (workspace.notes || []).filter(function (resource) {
+        return resource.submission_handle === handle;
+      });
+      var converted = roomNotesFromResources(column, resources);
+      var notebookState = column.win && column.win.__IPYNB_TO_HTML__;
+      var editor = column.doc && column.doc.getElementById("note-modal");
+      if (!force && editor && editor.classList.contains("open")) {
+        var current = roomColumnNotes(column);
+        if (JSON.stringify(current) !== JSON.stringify(resources.map(function (item) { return item.note; }))) deferred = true;
+        return;
+      }
+      column.notes = cloneJson(converted.notes);
+      if (notebookState && typeof notebookState.replaceNotes === "function") {
+        notebookState.replaceNotes(converted.notes, converted.runtimeIds);
+      }
+    });
+    var taskGrades = Object.create(null);
+    var notebookGrades = Object.create(null);
+    (workspace.task_grades || []).forEach(function (resource) {
+      var studentIndex = state.submissions.findIndex(function (item) {
+        return item.roomHandle === resource.submission_handle;
+      });
+      if (studentIndex < 0) return;
+      var taskIndex = state.tasks.findIndex(function (task) { return task.id === resource.task_id; });
+      if (taskIndex < 0) return;
+      var grade = resource.grade || {};
+      taskGrades[gradeKey(taskIndex, studentIndex)] = {
+        taskId: resource.task_id, taskNumber: state.tasks[taskIndex].number,
+        taskTitle: state.tasks[taskIndex].title, points: state.tasks[taskIndex].points,
+        student: state.submissions[studentIndex].name, grade: Number(grade.grade),
+        comment: String(grade.comment || ""), source: grade.source || "manual-task",
+        gradedAt: grade.graded_at || resource.updated_at,
+      };
+    });
+    (workspace.notebook_grades || []).forEach(function (resource) {
+      var studentIndex = state.submissions.findIndex(function (item) {
+        return item.roomHandle === resource.submission_handle;
+      });
+      if (studentIndex < 0) return;
+      var grade = resource.grade || {};
+      notebookGrades[notebookGradeKey(studentIndex)] = {
+        student: state.submissions[studentIndex].name, grade: Number(grade.grade),
+        maximum: Number(grade.maximum), comment: String(grade.comment || ""),
+        source: "manual-notebook", gradedAt: grade.graded_at || resource.updated_at,
+      };
+    });
+    state.grades = taskGrades;
+    state.notebookGrades = notebookGrades;
+    applyGradeDecoration();
+    updateDashboard();
+    return { deferred: deferred };
+  }
+
   function downloadFullHtml(column) {
     showToast("Preparing complete HTML…");
     return sourceModel(column).then(function () {
@@ -1310,6 +1484,10 @@
         : null;
       notebookState.initialCellNumber = initialIndex == null ? null : initialIndex + 1;
       if (typeof notebookState.applyClientHighlights === "function") notebookState.applyClientHighlights();
+      notebookState.onNotesChanged = function (notes) {
+        column.notes = cloneJson(notes || []);
+        if (roomAdapter) roomAdapter.syncNotes(column.index, roomColumnNotes(column, notes));
+      };
     }
     var style = doc.createElement("style");
     style.textContent = frameStyle();
@@ -3280,6 +3458,10 @@
         return downloadFullHtml(downloadColumn).then(function () { return { handled: true }; });
       }
       if (message.action === "upload-notebook") {
+        if (roomAdapter) {
+          showToast("Notebook replacement is disabled in a finalized room.");
+          return true;
+        }
         openContextNotebookPicker(sourceWindow);
         return true;
       }
@@ -3338,6 +3520,11 @@
   });
 
   sessionFileInput.addEventListener("change", function () {
+    if (roomAdapter) {
+      sessionFileInput.value = "";
+      showToast("Session import is disabled in a finalized room.");
+      return;
+    }
     var file = sessionFileInput.files && sessionFileInput.files[0];
     if (!file) return;
     readFile(file).then(function (data) {
@@ -3592,6 +3779,31 @@
   window.MultiNotebookGrader = {
     openNotebookAtCell: openNotebookAtCell,
     cacheStats: function () { return cache.stats(); },
+    setRoomAdapter: function (adapter) {
+      roomAdapter = adapter || null;
+      renderSelectedFiles();
+    },
+    selectedFiles: function () {
+      return {
+        base: baseInput.files && baseInput.files[0],
+        students: selectedStudentFiles.slice(),
+        tasks: taskInput.files && taskInput.files[0],
+        grades: gradesInput.files && gradesInput.files[0],
+        notes: selectedNotesFiles.slice(),
+      };
+    },
+    readFile: readFile,
+    notesFromLoadedFile: notesFromLoadedFile,
+    pairNotesByName: pairNotesByName,
+    openNotebooks: openNotebooks,
+    cacheIdentity: function (file) { return cache.fileIdentity(file); },
+    setStatus: setStatus,
+    showToast: showToast,
+    applyRoomWorkspace: applyRoomWorkspace,
+    roomGradeSnapshot: roomGradeSnapshot,
+    roomNotesSnapshot: function (studentIndex) {
+      return roomColumnNotes(state.columns[studentIndex]);
+    },
   };
 
 })();

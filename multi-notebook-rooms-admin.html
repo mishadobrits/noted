@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Multi-notebook room administration</title>
+<style>
+  :root { color-scheme: light; --line:#cbd2da; --ink:#17202a; --muted:#66717e; --accent:#285d8f; }
+  * { box-sizing:border-box; }
+  body { margin:0; color:var(--ink); background:#eef1f5; font:14px/1.45 system-ui,sans-serif; }
+  main { width:min(78rem,calc(100% - 2rem)); margin:2rem auto; }
+  .card { margin:1rem 0; padding:1rem; border:1px solid var(--line); border-radius:.7rem; background:#fff; }
+  h1,h2,h3 { margin:.2rem 0 .7rem; }
+  .fields { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.7rem; }
+  label { display:grid; gap:.25rem; color:var(--muted); }
+  input { min-width:0; padding:.55rem; border:1px solid var(--line); border-radius:.4rem; }
+  button,a.button { display:inline-block; margin:.3rem .3rem .3rem 0; padding:.5rem .7rem; border:1px solid var(--line); border-radius:.4rem; background:#fff; color:var(--ink); text-decoration:none; cursor:pointer; }
+  button.primary { color:#fff; background:var(--accent); border-color:var(--accent); }
+  button.danger { color:#9b241b; border-color:#d89a94; }
+  table { width:100%; border-collapse:collapse; }
+  th,td { padding:.5rem; border:1px solid var(--line); text-align:left; vertical-align:top; }
+  code { overflow-wrap:anywhere; }
+  pre { max-height:18rem; overflow:auto; margin:.5rem 0; padding:.7rem; background:#f4f6f8; border-radius:.4rem; white-space:pre-wrap; }
+  .muted { color:var(--muted); }
+  .secret { padding:.7rem; background:#fff7d9; border:1px solid #d6ad47; border-radius:.4rem; overflow-wrap:anywhere; }
+  .error { color:#9b241b; }
+  @media(max-width:760px){.fields{grid-template-columns:1fr} table{display:block;overflow:auto}}
+</style>
+</head>
+<body>
+<main>
+  <h1>Multi-notebook room administration</h1>
+  <p><a href="/rooms/">Create or open a grading room</a></p>
+  <section class="card">
+    <div class="fields">
+      <label>Room ID<input id="room-id" autocomplete="off"></label>
+      <label>Administrator credential<input id="admin-token" type="password" autocomplete="off"></label>
+      <label>Administrator name<input id="admin-actor" autocomplete="name"></label>
+    </div>
+    <button class="primary" id="open-room">Open private room details</button>
+    <button id="list-rooms">List all rooms (deployment admins)</button>
+    <div id="status" class="muted" role="status"></div>
+  </section>
+  <section id="room-actions" class="card" hidden></section>
+  <section id="room-details" class="card" hidden></section>
+  <section id="audit-details" class="card" hidden></section>
+</main>
+<script src="./multi-notebook-rooms-admin.js?v=server-rooms-1"></script>
+</body>
+</html>

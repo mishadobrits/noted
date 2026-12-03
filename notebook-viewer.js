@@ -62,6 +62,16 @@ async function makeHtmlSelfContained(html) {
 
   const state = window.__IPYNB_TO_HTML__;
   if (!state) return;
+  function newRuntimeNoteId() {
+    if (window.IpynbToHtml && typeof window.IpynbToHtml.newRuntimeNoteId === "function") {
+      return window.IpynbToHtml.newRuntimeNoteId();
+    }
+    if (window.crypto && typeof window.crypto.randomUUID === "function") return window.crypto.randomUUID();
+    return "noted-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+  }
+  function runtimeNoteId(value) {
+    return value != null && String(value).trim() ? String(value).trim() : newRuntimeNoteId();
+  }
   function normalizeNotesHorizontalGap(value) {
     const parsed = Number(value);
     if (!Number.isFinite(parsed)) return 5.125;
@@ -663,6 +673,7 @@ async function makeHtmlSelfContained(html) {
     else if (typeof header !== "string") header = String(header);
     return {
       note_id: noteId != null ? noteId : item.note_id,
+      runtime_note_id: runtimeNoteId(item.runtime_note_id),
       kind: item.kind === "individual" ? "individual" : null,
       individual_comment_id: item.individual_comment_id == null ? null : String(item.individual_comment_id),
       confidence: item.confidence != null && Number.isFinite(Number(item.confidence)) ? Number(item.confidence) : null,
@@ -1140,7 +1151,9 @@ async function makeHtmlSelfContained(html) {
     stripStoredNotes(exportNotebook);
     const notesState = notes().map(function (n, i) {
       const id = n.note_id != null ? n.note_id : i;
-      return Object.assign({}, normalizeNote(n, id), { note_id: id });
+      const exported = Object.assign({}, normalizeNote(n, id), { note_id: id });
+      delete exported.runtime_note_id;
+      return exported;
     });
     const diffMode = document.body.getAttribute("data-diff-mode") || state.diffInitialMode || "filtered";
     return {
@@ -6407,6 +6420,7 @@ async function makeHtmlSelfContained(html) {
   const noteEditorModeButtons = Array.prototype.slice.call(document.querySelectorAll("[data-note-editor-mode]"));
   const modalPasteNote = document.getElementById("modal-paste-note");
   let editId = null;
+  let externalNoteEditorClose = null;
   let attachTargetId = null;
   let attachPickActive = false;
   let attachPickPending = null;
@@ -8451,6 +8465,9 @@ async function makeHtmlSelfContained(html) {
   }
 
   function closeModal() {
+    const wasOpen = backdrop.classList.contains("open");
+    const onExternalClose = externalNoteEditorClose;
+    externalNoteEditorClose = null;
     closeClassificationMenu(false);
     backdrop.classList.remove("open");
     editId = null;
@@ -8462,6 +8479,18 @@ async function makeHtmlSelfContained(html) {
     setAttachModeUI(false, false);
     updateAttachPickedLabel();
     setPlacementUI("selection", { hide: false });
+    if (wasOpen && onExternalClose) setTimeout(onExternalClose, 0);
+  }
+
+  function openNoteEditor(runtimeId, onClose) {
+    if (notesLocked || modalIsOpen() || placementModalIsOpen()) return false;
+    const note = notes().find(function (item) {
+      return String(item.runtime_note_id) === String(runtimeId);
+    });
+    if (!note) return false;
+    externalNoteEditorClose = typeof onClose === "function" ? onClose : null;
+    openModal("edit", note, { focusAnchor: 0 });
+    return true;
   }
 
   document.getElementById("modal-cancel").addEventListener("click", closeModal);
@@ -8597,6 +8626,10 @@ async function makeHtmlSelfContained(html) {
     });
     recolorAutoNotes();
     applyClientHighlights();
+    if (typeof state.onNotesChanged === "function") {
+      try { state.onNotesChanged(getNotesWithRuntimeIds()); }
+      catch (error) { setTimeout(function () { throw error; }, 0); }
+    }
   }
 
   document.getElementById("modal-save").addEventListener("click", function () {
@@ -9602,8 +9635,19 @@ async function makeHtmlSelfContained(html) {
 
   function replaceNotes(nextNotes) {
     if (!Array.isArray(nextNotes)) throw new TypeError("replaceNotes expects an array");
+    const suppliedRuntimeIds = arguments.length > 1 ? arguments[1] : null;
+    if (suppliedRuntimeIds != null &&
+        (!Array.isArray(suppliedRuntimeIds) || suppliedRuntimeIds.length !== nextNotes.length)) {
+      throw new TypeError("replaceNotes runtime IDs must match the notes array");
+    }
+    const runtimeIds = Object.create(null);
     state.notes = nextNotes.map(function (note, index) {
-      return normalizeNote(note, note && note.note_id != null ? note.note_id : index);
+      const source = Object.assign({}, note || {});
+      if (suppliedRuntimeIds) source.runtime_note_id = suppliedRuntimeIds[index];
+      const normalized = normalizeNote(source, note && note.note_id != null ? note.note_id : index);
+      if (runtimeIds[normalized.runtime_note_id]) throw new Error("runtime note IDs must be unique");
+      runtimeIds[normalized.runtime_note_id] = true;
+      return normalized;
     });
     resolveNotesCellIds(state.notes);
     recolorAutoNotes();
@@ -9617,6 +9661,44 @@ async function makeHtmlSelfContained(html) {
     applySelectedNoteVisuals();
     updateNoteNav();
     return state.notes.length;
+  }
+
+  function getNoteRuntimeIds() {
+    return notes().map(function (note) { return note.runtime_note_id; });
+  }
+
+  function getNotesWithRuntimeIds() {
+    return notes().map(function (note) {
+      const exported = noteToExportObj(note);
+      exported.runtime_note_id = note.runtime_note_id;
+      return exported;
+    });
+  }
+
+  function editNote(runtimeId, patch) {
+    if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+      throw new TypeError("editNote expects a note patch object");
+    }
+    const note = notes().find(function (item) {
+      return String(item.runtime_note_id) === String(runtimeId);
+    });
+    if (!note) return false;
+    const next = Object.assign({}, note, patch, {
+      note_id: note.note_id,
+      runtime_note_id: note.runtime_note_id,
+    });
+    replaceNoteInPlace(note, normalizeNote(next, note.note_id));
+    persistAndRefresh();
+    return true;
+  }
+
+  function removeNote(runtimeId) {
+    const note = notes().find(function (item) {
+      return String(item.runtime_note_id) === String(runtimeId);
+    });
+    if (!note) return false;
+    removeNoteById(note.note_id);
+    return true;
   }
 
   function replaceNotebookWindow(entries) {
@@ -9936,6 +10018,11 @@ async function makeHtmlSelfContained(html) {
   wireNoteNav();
 
   state.downloadNotesJson = downloadNotesJson;
+  state.openNoteEditor = openNoteEditor;
+  state.getNoteRuntimeIds = getNoteRuntimeIds;
+  state.getNotesWithRuntimeIds = getNotesWithRuntimeIds;
+  state.editNote = editNote;
+  state.removeNote = removeNote;
   state.downloadIpynb = downloadIpynb;
   state.downloadAsHtml = downloadAsHtml;
   state.openHtmlExportSettings = openHtmlExportSettings;
@@ -9943,6 +10030,7 @@ async function makeHtmlSelfContained(html) {
   state.applyClientHighlights = applyClientHighlights;
   state.refreshNoteGeometry = refreshNoteGeometry;
   state.releaseInitialLayoutPin = releaseInitialLayoutPin;
+  state.jumpToNote = jumpToConnectorNote;
   state.applyDiffFilterPatterns = applyDiffFilterPatterns;
   state.updateNoteNav = updateNoteNav;
   state.updateDiffNav = updateDiffNav;
