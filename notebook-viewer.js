@@ -9878,6 +9878,11 @@ async function makeHtmlSelfContained(html) {
     const width = Math.max(1, Math.ceil(Number(dimensions && dimensions.width) || 0));
     const height = Math.max(1, Math.ceil(Number(dimensions && dimensions.height) || 0));
     if (!slot || !(width > 0) || !(height > 0)) return null;
+    const collapsed = directChildWithClass(slot, "output-collapse");
+    if (collapsed && collapsed.classList.contains("is-tall") && !collapsed.classList.contains("is-open")) {
+      unlockDeferredOutputDimensions(slot);
+      return { width: width, height: height };
+    }
     slot.dataset.deferredOutputLayout = "locked";
     slot.style.boxSizing = "border-box";
     slot.style.width = width + "px";

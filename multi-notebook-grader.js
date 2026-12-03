@@ -3595,6 +3595,7 @@
     clearTimeout(state.resizeTimer);
     state.resizeTimer = setTimeout(function () {
       var column = state.columns[state.activeIndex];
+      if (!column) return;
       invalidateChangedOutputWidths(column);
       ensureCompleteOutputDimensionCache(column).then(function () {
         normalizeHydratedOutputLayouts(column);
