@@ -55,6 +55,27 @@
       '<code>' + escapeHtml(value) + '</code>' + (detail ? '<br><span>' + escapeHtml(detail) + '</span>' : "") + '</div>';
   }
 
+  function invitationBlock(invitation) {
+    if (invitation) {
+      return secretBlock(
+        "Room invitation — copy and store it now", invitation,
+        "Share it only with graders. They also need the exact complete set of notebooks."
+      );
+    }
+    return '<div class="room-secret room-secret-pending"><strong>Room invitation</strong><br>' +
+      '<span>Created after you finalize the room. It will appear here, directly beneath the administrator credential.</span></div>';
+  }
+
+  function credentialPair(adminToken, invitation) {
+    return '<div class="room-credential-pair" id="room-credential-pair">' +
+      '<div class="room-admin-secret">' + secretBlock(
+        "One-time room administrator credential — copy and store it now", adminToken,
+        "It cannot be recovered from the server."
+      ) + '</div>' +
+      '<div class="room-invitation-secret" id="room-invitation-secret">' + invitationBlock(invitation) + '</div>' +
+      '</div>';
+  }
+
   function fileStem(file) {
     return String(file && file.name || "Student").replace(/\.ipynb$/i, "").replace(/[._-]+/g, " ").trim();
   }
@@ -325,7 +346,7 @@
     document.body.classList.add("room-landing");
     panel.hidden = false;
     panel.innerHTML = '<h2>Create a grading room</h2>' +
-      '<p>Rooms are persistent. You will receive a one-time administrator credential after creation.</p>' +
+      '<p>Rooms are persistent. You will receive a one-time administrator credential after creation; the room invitation will appear directly beneath it after finalization.</p>' +
       '<div class="room-fields"><label>Room name<input id="new-room-name" maxlength="200" autocomplete="off"></label></div>' +
       '<div class="loader-actions"><button type="button" class="primary" id="create-room">Create room</button>' +
       '<a href="/rooms/admin">Deployment administration</a></div><div id="create-room-result"></div>';
@@ -341,10 +362,8 @@
           method: "POST", body: JSON.stringify({ name: document.getElementById("new-room-name").value }),
         });
         sessionStorage.setItem("multi-notebook-room-admin::" + created.id, created.admin_token);
-        result.innerHTML = secretBlock(
-          "One-time room administrator credential — copy and store it now", created.admin_token,
-          "It cannot be recovered from the server."
-        ) + '<div class="loader-actions"><a class="file-picker-button" href="/rooms/' + created.id + '?setup=1">Continue to room setup</a></div>';
+        result.innerHTML = credentialPair(created.admin_token, "") +
+          '<div class="loader-actions"><a class="file-picker-button" href="/rooms/' + created.id + '?setup=1">Continue to room setup</a></div>';
       } catch (error) { result.textContent = error.message; }
       finally { button.disabled = false; }
     });
@@ -361,6 +380,7 @@
     adapter.adminSetup = setup;
     setBoxesForSetup(setup);
     var storedInvitation = sessionStorage.getItem(invitationKey) || "";
+    var storedAdminToken = sessionStorage.getItem(adminKey) || "";
     var roomName = manifest && manifest.room && manifest.room.name || "Grading room";
     panel.innerHTML = '<h2>' + escapeHtml(roomName) + '</h2>' +
       (setup
@@ -369,9 +389,10 @@
       '<div class="room-fields"><label>Your display name<input id="room-actor" maxlength="200" autocomplete="name"></label>' +
       (setup ? "" : '<label>Room invitation<input id="room-invitation" type="password" autocomplete="off" value="' + escapeHtml(storedInvitation) + '"></label>') +
       '</div>' +
-      (sessionStorage.getItem(adminKey)
-        ? '<div class="loader-actions"><a href="/rooms/admin?room=' + roomId + '">Open private room administration</a></div>'
-        : "") + '<div id="room-secret-result"></div>';
+      (storedAdminToken
+        ? credentialPair(storedAdminToken, storedInvitation) +
+          '<div class="loader-actions"><a href="/rooms/admin?room=' + roomId + '">Open private room administration</a></div>'
+        : "");
     var remembered = localStorage.getItem("multi-notebook-room-actor") || "";
     document.getElementById("room-actor").value = remembered;
     document.querySelector("h1").textContent = setup ? "Configure multi-notebook grading room" : "Open multi-notebook grading room";
@@ -488,10 +509,18 @@
       method: "POST", headers: authorization(adminToken), body: JSON.stringify({ actor: actor }),
     });
     sessionStorage.setItem(invitationKey, finalized.invitation);
-    document.getElementById("room-secret-result").innerHTML = secretBlock(
-      "Secret room invitation — share it only with graders", finalized.invitation,
-      "Graders also need the exact complete set of notebooks."
-    );
+    var invitationSecret = document.getElementById("room-invitation-secret");
+    invitationSecret.innerHTML = invitationBlock(finalized.invitation) +
+      '<div class="loader-actions"><button type="button" class="primary" id="confirm-room-credentials">' +
+      'I saved both credentials — open grading room</button></div>';
+    var confirmCredentials = document.getElementById("confirm-room-credentials");
+    invitationSecret.scrollIntoView({ block: "nearest" });
+    confirmCredentials.focus();
+    Grader.setStatus("Room finalized. Save both credentials before opening the grading room.", false);
+    await new Promise(function (resolve) {
+      confirmCredentials.addEventListener("click", resolve, { once: true });
+    });
+    Grader.setStatus("Opening the finalized grading room…", false);
     await enterRoom(finalized.invitation, actor, prepared);
   }
 
