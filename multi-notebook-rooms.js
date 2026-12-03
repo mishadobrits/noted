@@ -22,6 +22,10 @@
   var adminKey = roomId ? "multi-notebook-room-admin::" + roomId : "";
   var invitationKey = roomId ? "multi-notebook-room-invitation::" + roomId : "";
 
+  function finishRoomBoot() {
+    document.documentElement.classList.remove("room-booting");
+  }
+
   function escapeHtml(value) {
     return String(value == null ? "" : value).replace(/[&<>"']/g, function (character) {
       return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[character];
@@ -367,6 +371,7 @@
       } catch (error) { result.textContent = error.message; }
       finally { button.disabled = false; }
     });
+    finishRoomBoot();
     return;
   }
 
@@ -397,6 +402,7 @@
     document.getElementById("room-actor").value = remembered;
     document.querySelector("h1").textContent = setup ? "Configure multi-notebook grading room" : "Open multi-notebook grading room";
     Grader.setRoomAdapter(adapter);
+    finishRoomBoot();
   }
 
   async function roomFiles() {

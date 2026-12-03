@@ -4,6 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Multi-notebook grading showcase</title>
+<script>
+  if (/^\/rooms(?:\/|\/[0-9a-f-]{36})?$/i.test(window.location.pathname)) {
+    document.documentElement.classList.add("room-booting");
+  }
+</script>
 <link rel="stylesheet" href="./export-settings-dialog.css">
 <style>
   :root {
@@ -53,6 +58,9 @@
     border-radius: 0.8rem;
     box-shadow: 0 16px 50px rgba(38, 49, 61, 0.08);
   }
+  .room-boot-placeholder { display: none; }
+  html.room-booting .loader-card > * { display: none !important; }
+  html.room-booting .loader-card > .room-boot-placeholder { display: block !important; }
   h1 { margin: 0 0 0.45rem; font-size: 1.65rem; }
   .room-panel {
     width: 100%;
@@ -406,6 +414,10 @@
 <body>
   <section class="loader" id="loader">
     <div class="loader-card">
+      <div class="room-boot-placeholder" role="status">
+        <h1>Loading grading room…</h1>
+        <p class="lede">Preparing the room interface.</p>
+      </div>
       <section class="room-panel" id="room-panel" hidden></section>
       <h1>Multi-notebook grading showcase</h1>
       <p class="lede">
@@ -568,6 +580,6 @@
   <script src="./multi-notebook-core.js?v=measured-output-4"></script>
   <script src="./multi-notebook-cache.js?v=decoded-neighbors-6"></script>
   <script src="./multi-notebook-grader.js?v=server-rooms-1"></script>
-  <script src="./multi-notebook-rooms.js?v=server-rooms-2"></script>
+  <script src="./multi-notebook-rooms.js?v=server-rooms-3"></script>
 </body>
 </html>
