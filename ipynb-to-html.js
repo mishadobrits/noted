@@ -38,6 +38,10 @@
  *     initialCellNumber, deferHeavyOutputs, heavyOutputThreshold,
  *     omitExportNotebook, deferredOutputs, compactHtml
  *   })
+ *   convertNotebookPreviewToHtml(notebookObj, {
+ *     title, sourceName, notes, startIndex, endIndex,
+ *     deferHeavyOutputs, heavyOutputThreshold
+ *   })
  *   convertNotebookToHtml({ notebook: notebookObj, diff?, notes?, ...options })
  *   parseNotesList(data, label)
  *   notesFromNotebook(nb)
@@ -698,6 +702,22 @@
     };
   }
 
+  function newRuntimeNoteId() {
+    var cryptoObject = typeof globalThis !== "undefined" ? globalThis.crypto : null;
+    if (cryptoObject && typeof cryptoObject.randomUUID === "function") {
+      return cryptoObject.randomUUID();
+    }
+    var random = "";
+    for (var i = 0; i < 4; i++) {
+      random += Math.floor(Math.random() * 0x100000000).toString(16).padStart(8, "0");
+    }
+    return "noted-" + random;
+  }
+
+  function runtimeNoteId(value) {
+    return value != null && String(value).trim() ? String(value).trim() : newRuntimeNoteId();
+  }
+
 
   function anchorToJsonObj(a) {
     var obj = {
@@ -746,6 +766,7 @@
   function makeNote(fields) {
     var n = {
       note_id: fields.note_id,
+      runtime_note_id: runtimeNoteId(fields.runtime_note_id),
       kind: fields.kind === "individual" ? "individual" : null,
       individual_comment_id: fields.individual_comment_id == null ? null : String(fields.individual_comment_id),
       confidence: fields.confidence != null && Number.isFinite(Number(fields.confidence)) ? Number(fields.confidence) : null,
@@ -817,6 +838,7 @@
   function noteSpanForAnchor(n, anchorIndex, start, end) {
     return makeNote({
       note_id: n.note_id,
+      runtime_note_id: n.runtime_note_id,
       kind: n.kind,
       individual_comment_id: n.individual_comment_id,
       confidence: n.confidence,
@@ -1016,6 +1038,7 @@
     if (!Array.isArray(data))
       throw new Error(label + " must be a JSON array");
     var notes = [];
+    var runtimeIds = Object.create(null);
     for (var i = 0; i < data.length; i++) {
       var item = data[i];
       if (!item || typeof item !== "object" || Array.isArray(item))
@@ -1076,9 +1099,9 @@
           throw new Error(label + "[" + i + "] requires substring (or anchors)");
         anchors.push(parseOneAnchor(item, label + "[" + i + "]"));
       }
-      notes.push(
-        makeNote({
+      var note = makeNote({
           note_id: i,
+          runtime_note_id: item.runtime_note_id,
           kind: kind,
           individual_comment_id: individual_comment_id,
           confidence: confidence,
@@ -1088,8 +1111,11 @@
           comment: comment,
           opacity: opacity,
           anchors: anchors,
-        })
-      );
+        });
+      if (runtimeIds[note.runtime_note_id])
+        throw new Error(label + "[" + i + "].runtime_note_id must be unique");
+      runtimeIds[note.runtime_note_id] = true;
+      notes.push(note);
     }
     return notes;
   }
@@ -2817,7 +2843,7 @@
     var parent = noteParentId(n);
     var hdr = n.header && String(n.header).trim() ? String(n.header).trim() : "";
     var headerHtml = hdr
-      ? '<div class="note-card-header">' + escapeHtml(hdr) + "</div>"
+      ? '<div class="note-card-header md-note"><div class="note-card-title">' + markdownToHtml(hdr) + "</div></div>"
       : "";
     var noteColor = HtmlSanitize.safeHexColor(n.color);
     return (
@@ -2989,14 +3015,19 @@
   }
 
   function lightweightHydrationOutput(output) {
-    var copy = JSON.parse(JSON.stringify(output));
-    var data = copy && copy.data;
-    if (!data) return copy;
-    delete data["image/png"];
-    delete data["image/jpeg"];
-    delete data["image/jpg"];
-    delete data["image/svg+xml"];
-    return copy;
+    if (!output || typeof output !== "object") return output;
+    var copy = Object.assign({}, output);
+    var data = output.data;
+    if (data) {
+      var lightweightData = {};
+      Object.keys(data).forEach(function (key) {
+        if (key !== "image/png" && key !== "image/jpeg" && key !== "image/jpg" && key !== "image/svg+xml") {
+          lightweightData[key] = data[key];
+        }
+      });
+      copy.data = lightweightData;
+    }
+    return JSON.parse(JSON.stringify(copy));
   }
 
   function renderOutput(output, outputIndex, cellIndex, notes, renderOptions) {
@@ -3968,22 +3999,35 @@
         hasFilteredDiffVariant = true;
       }
     }
+    var deferredByCell = Object.create(null);
+    deferredOutputs.forEach(function (entry) {
+      if (entry.cellIndex < startIndex || entry.cellIndex >= endIndex) return;
+      var key = String(entry.cellIndex);
+      if (!deferredByCell[key]) deferredByCell[key] = [];
+      deferredByCell[key].push(entry);
+    });
     var notebook = {
       nbformat: nb.nbformat,
       nbformat_minor: nb.nbformat_minor,
       metadata: JSON.parse(JSON.stringify(nb.metadata || {})),
-      cells: JSON.parse(JSON.stringify(cells)),
+      cells: cells.map(function (cell, localIndex) {
+        var entries = deferredByCell[String(startIndex + localIndex)] || [];
+        if (!entries.length) return JSON.parse(JSON.stringify(cell));
+        var prepared = Object.assign({}, cell);
+        entries.forEach(function (entry) {
+          if (entry.synthetic) {
+            prepared.metadata = Object.assign({}, prepared.metadata || {});
+            var syntheticMeta = Object.assign({}, prepared.metadata[NOTES_META_KEY] || {});
+            syntheticMeta.output = null;
+            prepared.metadata[NOTES_META_KEY] = syntheticMeta;
+          } else if (Array.isArray(prepared.outputs) && entry.outputIndex < prepared.outputs.length) {
+            if (prepared.outputs === cell.outputs) prepared.outputs = cell.outputs.slice();
+            prepared.outputs[entry.outputIndex] = null;
+          }
+        });
+        return JSON.parse(JSON.stringify(prepared));
+      }),
     };
-    deferredOutputs.forEach(function (entry) {
-      var copied = notebook.cells[entry.cellIndex - startIndex];
-      if (!copied) return;
-      if (entry.synthetic) {
-        var syntheticMeta = copied.metadata && copied.metadata[NOTES_META_KEY];
-        if (syntheticMeta) syntheticMeta.output = null;
-      } else if (Array.isArray(copied.outputs) && entry.outputIndex < copied.outputs.length) {
-        copied.outputs[entry.outputIndex] = null;
-      }
-    });
     stripStoredNotes(notebook);
     attachGeneratedDiffVariants(notebook);
     return {
@@ -4099,6 +4143,7 @@
     var notesState = notes.map(function (n) {
       var o = noteToJsonObj(n);
       o.note_id = n.note_id;
+      if (options.includeRuntimeNoteIds === true) o.runtime_note_id = n.runtime_note_id;
       return o;
     });
     var cellMdHtml = chunk.cellMarkdownHtml;
@@ -4391,24 +4436,24 @@
         ? '    <div class="diff-mode-grid" aria-label="Diff display mode">\n' +
           '      <button type="button" data-diff-mode="full" aria-pressed="false" title="Show every addition and deletion">Full</button>\n' +
           '      <button type="button" data-diff-mode="filtered" aria-pressed="false" title="Filter matching deletions and additions; right-click to edit filters">Filtered ±</button>\n' +
-          '      <button type="button" data-diff-mode="additions" aria-pressed="false" title="Hide deletions and filter matching additions">No deletions</button>\n' +
+          '      <button type="button" data-diff-mode="additions" aria-pressed="false" title="Hide deletions and filter matching additions">Only additions</button>\n' +
           '      <button type="button" data-diff-mode="off" aria-pressed="false" title="Show the new notebook without diff highlighting">No diff</button>\n' +
           '    </div>\n' +
           '    <div class="diff-nav-position" id="diff-nav-position">No diff selected</div>\n'
         : "") +
-      '    <button type="button" id="diff-nav-prev" disabled title="Go to the previous diff">\n' +
+      '    <button type="button" id="diff-nav-prev" disabled aria-keyshortcuts="Control+Shift+ArrowUp" title="Ctrl+Shift+↑">\n' +
       '      ← Previous diff\n' +
       "    </button>\n" +
-      '    <button type="button" id="diff-nav-next" disabled title="Go to the next diff">\n' +
+      '    <button type="button" id="diff-nav-next" disabled aria-keyshortcuts="Control+Shift+ArrowDown" title="Ctrl+Shift+↓">\n' +
       '      Next diff →\n' +
       "    </button>\n" +
       "  </div>\n" +
       '  <div id="note-nav" class="note-nav" role="navigation" aria-label="' + (russianNotes ? "Комментарии за пределами экрана" : "Notes off screen") + '">\n' +
-      '    <button type="button" id="note-nav-above" disabled title="' + (russianNotes ? "Перейти к ближайшему комментарию выше" : "Jump to the nearest note above the viewport") + '">\n' +
-      '      ↑ <span class="note-nav-count" id="note-nav-above-count">0</span> ' + (russianNotes ? "выше" : "above") + '\n' +
+      '    <button type="button" id="note-nav-above" disabled aria-keyshortcuts="Control+ArrowUp" title="Ctrl+↑">\n' +
+      '      ← <span class="note-nav-count" id="note-nav-above-count">0</span> ' + (russianNotes ? "предыдущая заметка" : "previous note") + '\n' +
       "    </button>\n" +
-      '    <button type="button" id="note-nav-below" disabled title="' + (russianNotes ? "Перейти к ближайшему комментарию ниже" : "Jump to the nearest note below the viewport") + '">\n' +
-      '      ↓ <span class="note-nav-count" id="note-nav-below-count">0</span> ' + (russianNotes ? "ниже" : "below") + '\n' +
+      '    <button type="button" id="note-nav-below" disabled aria-keyshortcuts="Control+ArrowDown" title="Ctrl+↓">\n' +
+      '      → <span class="note-nav-count" id="note-nav-below-count">0</span> ' + (russianNotes ? "следующая заметка" : "next note") + '\n' +
       "    </button>\n" +
       "  </div>\n" +
       "</div>\n\n" +
@@ -4502,6 +4547,209 @@
     );
   }
 
+  /**
+   * Render the notebook-only preview used by the task-range editor.
+   *
+   * This deliberately does not embed the full notebook viewer, its editor
+   * controls, or a second copy of the notebook in bootstrap state.  A review
+   * page can have a large base notebook (and several such pages can be open at
+   * once), so putting the full interactive document in an iframe needlessly
+   * increases renderer memory and IPC pressure.  The returned document keeps
+   * the already-rendered Markdown/LaTeX and cell-row data attributes, and adds
+   * only the small amount of script needed to typeset math and mark cell ranges.
+   */
+  function convertNotebookPreviewToHtml(nb, options) {
+    options = options || {};
+    var title = options.title != null ? options.title : "Notebook preview";
+    var sourceName = options.sourceName != null ? options.sourceName : "notebook.ipynb";
+    var deferredOutputs = [];
+    var chunk = renderNotebookChunk(nb, {
+      startIndex: options.startIndex,
+      endIndex: options.endIndex,
+      notes: options.notes,
+      deferHeavyOutputs: options.deferHeavyOutputs !== false,
+      heavyOutputThreshold: options.heavyOutputThreshold,
+      deferredOutputs: deferredOutputs,
+    });
+    var rangeNotes = chunk.notes.map(function (note) {
+      return {
+        note_id: note.note_id,
+        color: note.color,
+        opacity: note.opacity,
+        header: note.header,
+        anchors: (note.anchors || []).filter(function (anchor) {
+          return anchor.target === "cell_range" &&
+            anchor.start_cell_id != null && anchor.end_cell_id != null;
+        }).map(function (anchor) {
+          return {
+            target: "cell_range",
+            start_cell_id: String(anchor.start_cell_id),
+            end_cell_id: String(anchor.end_cell_id),
+          };
+        }),
+      };
+    }).filter(function (note) { return note.anchors.length > 0; });
+    var rangeJson = JSON.stringify(rangeNotes).replace(/<\//g, "<\\/");
+    var katexCss =
+      "https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css";
+    var katexJs =
+      "https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js";
+    var katexCssIntegrity =
+      "sha384-nB0miv6/jRmo5UMMR1wu3Gz6NLsoTkbqJghGIsx//Rlm+ZU03BU6SQNC66uf4l5+";
+    var katexJsIntegrity =
+      "sha384-7zkQWkzuo3B5mTepMUcHkMB5jZaolc2xDwL6VFqjFALcbeS9Ggm/Yr2r3Dy4lfFg";
+    var bundledKatex = typeof globalThis !== "undefined" && globalThis.NotedKatexAssets;
+    var hasBundledKatex = bundledKatex &&
+      typeof bundledKatex.css === "string" &&
+      typeof bundledKatex.js === "string";
+    var katexHead = hasBundledKatex
+      ? '<style data-bundled-katex="true">' +
+        bundledKatex.css.replace(/<\/style/gi, "<\\/style") +
+        "</style>\n"
+      : '<link rel="stylesheet" href="' + katexCss + '" integrity="' +
+        katexCssIntegrity + '" crossorigin="anonymous">\n';
+    var katexScript = hasBundledKatex
+      ? '<script data-bundled-katex="true">' +
+        bundledKatex.js.replace(/<\/script/gi, "<\\/script") +
+        "</script>\n"
+      : '<script src="' + katexJs + '" integrity="' + katexJsIntegrity +
+        '" crossorigin="anonymous"></script>\n';
+    var staticPreviewBoot =
+      "(function () {\n" +
+      "  var ranges = " + rangeJson + ";\n" +
+      "  var rows = Array.prototype.slice.call(document.querySelectorAll('.cell-row[data-cell-id]'));\n" +
+      "  var indexes = Object.create(null);\n" +
+      "  rows.forEach(function (row, index) { indexes[row.getAttribute('data-cell-id')] = index; });\n" +
+      "  var colors = ['#3584e4', '#9141ac', '#26a269', '#c64600', '#a51d2d', '#1c71d8'];\n" +
+      "  ranges.forEach(function (note, noteIndex) {\n" +
+      "    (note.anchors || []).forEach(function (anchor) {\n" +
+      "      var start = indexes[anchor.start_cell_id]; var end = indexes[anchor.end_cell_id];\n" +
+      "      if (start == null || end == null) return;\n" +
+      "      if (end < start) { var swap = start; start = end; end = swap; }\n" +
+      "      var color = note.color || colors[noteIndex % colors.length];\n" +
+      "      for (var index = start; index <= end; index += 1) {\n" +
+      "        var section = rows[index].querySelector('section.cell');\n" +
+      "        if (!section) continue;\n" +
+      "        section.classList.add('task-range-cell');\n" +
+      "        section.style.setProperty('--task-range-color', color);\n" +
+      "      }\n" +
+      "      var first = rows[start].querySelector('section.cell');\n" +
+      "      var last = rows[end].querySelector('section.cell');\n" +
+      "      if (first) first.classList.add('task-range-start');\n" +
+      "      if (last) last.classList.add('task-range-end');\n" +
+      "      if (first) {\n" +
+      "        var cascade = rows[start].querySelector('.notes-cascade');\n" +
+      "        if (cascade) {\n" +
+      "          var rail = document.createElement('aside');\n" +
+      "          rail.className = 'cell-notes-rail static-range-rail';\n" +
+      "          var card = document.createElement('div');\n" +
+      "          card.className = 'note-card static-range-note';\n" +
+      "          card.setAttribute('data-note', String(note.note_id));\n" +
+      "          card.setAttribute('data-anchor-target', 'cell_range');\n" +
+      "          card.setAttribute('data-start-cell-id', String(anchor.start_cell_id));\n" +
+      "          card.setAttribute('data-end-cell-id', String(anchor.end_cell_id));\n" +
+      "          card.style.borderLeftColor = color;\n" +
+      "          card.style.setProperty('--note-color', color);\n" +
+      "          var header = document.createElement('div');\n" +
+      "          header.className = 'note-card-header md-note';\n" +
+      "          header.textContent = note.header || ('Task range ' + String(noteIndex + 1));\n" +
+      "          var body = document.createElement('div');\n" +
+      "          body.className = 'note-card-body md-note';\n" +
+      "          body.textContent = '\u0434\u0438\u0430\u043f\u0430\u0437\u043e\u043d \u044f\u0447\u0435\u0435\u043a: ' + String(start + 1) + '\u2013' + String(end + 1);\n" +
+      "          card.appendChild(header);\n" +
+      "          card.appendChild(body);\n" +
+      "          rail.appendChild(card);\n" +
+      "          cascade.appendChild(rail);\n" +
+      "        }\n" +
+      "      }\n" +
+      "    });\n" +
+      "  });\n" +
+      "  var overlay = document.createElement('div');\n" +
+      "  overlay.className = 'task-range-overlay';\n" +
+      "  overlay.setAttribute('aria-hidden', 'true');\n" +
+      "  document.body.appendChild(overlay);\n" +
+      "  function drawRangeBraces() {\n" +
+      "    overlay.replaceChildren();\n" +
+      "    var pageWidth = Math.max(document.documentElement.scrollWidth, document.body.scrollWidth, window.innerWidth);\n" +
+      "    var pageHeight = Math.max(document.documentElement.scrollHeight, document.body.scrollHeight, window.innerHeight);\n" +
+      "    overlay.style.width = pageWidth + 'px'; overlay.style.height = pageHeight + 'px';\n" +
+      "    ranges.forEach(function (note, noteIndex) {\n" +
+      "      (note.anchors || []).forEach(function (anchor) {\n" +
+      "        var start = indexes[anchor.start_cell_id]; var end = indexes[anchor.end_cell_id];\n" +
+      "        if (start == null || end == null) return;\n" +
+      "        if (end < start) { var swap = start; start = end; end = swap; }\n" +
+      "        var first = rows[start].querySelector('section.cell'); var last = rows[end].querySelector('section.cell');\n" +
+      "        if (!first || !last) return;\n" +
+      "        var firstRect = first.getBoundingClientRect(); var lastRect = last.getBoundingClientRect();\n" +
+      "        var x = Math.max(12, Math.min(firstRect.left, lastRect.left) - 13 + window.scrollX);\n" +
+      "        var top = firstRect.top + window.scrollY; var bottom = lastRect.bottom + window.scrollY;\n" +
+      "        var width = Math.max(18, Math.min(42, firstRect.left - 18));\n" +
+      "        var color = note.color || colors[noteIndex % colors.length];\n" +
+      "        var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');\n" +
+      "        svg.classList.add('task-range-brace'); svg.style.left = x + 'px'; svg.style.top = top + 'px'; svg.style.width = width + 'px'; svg.style.height = Math.max(20, bottom - top) + 'px';\n" +
+      "        svg.style.color = color; svg.setAttribute('data-range-top-boundary', String(start)); svg.setAttribute('data-range-bottom-boundary', String(end));\n" +
+      "        svg.setAttribute('data-note', String(note.note_id)); svg.setAttribute('aria-label', note.header || ('Task range ' + String(noteIndex + 1)));\n" +
+      "        var path = document.createElementNS('http://www.w3.org/2000/svg', 'path');\n" +
+      "        path.setAttribute('d', 'M ' + (width - 2) + ' 2 H 7 Q 2 2 2 7 V ' + Math.max(7, bottom - top - 7) + ' Q 2 ' + Math.max(7, bottom - top - 2) + ' 7 ' + Math.max(7, bottom - top - 2) + ' H ' + (width - 2));\n" +
+      "        path.setAttribute('fill', 'none'); path.setAttribute('stroke', 'currentColor'); path.setAttribute('stroke-width', '2'); path.setAttribute('vector-effect', 'non-scaling-stroke');\n" +
+      "        svg.appendChild(path); overlay.appendChild(svg);\n" +
+      "      });\n" +
+      "    });\n" +
+      "  }\n" +
+      "  overlay.addEventListener('click', function (event) {\n" +
+      "    var brace = event.target.closest && event.target.closest('.task-range-brace'); if (!brace) return;\n" +
+      "    var index = Number(event.clientY + window.scrollY - parseFloat(brace.style.top || '0')) <= brace.clientHeight / 2\n" +
+      "      ? Number(brace.getAttribute('data-range-top-boundary')) : Number(brace.getAttribute('data-range-bottom-boundary'));\n" +
+      "    if (rows[index]) rows[index].scrollIntoView({ block: 'start', behavior: 'smooth' });\n" +
+      "  });\n" +
+      "  function typesetMath() {\n" +
+      "    if (!window.katex || typeof window.katex.render !== 'function') return;\n" +
+      "    document.querySelectorAll('.tex-math[data-tex]').forEach(function (element) {\n" +
+      "      if (element.querySelector('.katex')) return;\n" +
+      "      var raw = element.getAttribute('data-tex') || '';\n" +
+      "      var display = false;\n" +
+      "      var tex = raw.trim();\n" +
+      "      if (tex.slice(0, 2) === '$$' && tex.slice(-2) === '$$') { display = true; tex = tex.slice(2, -2); }\n" +
+      "      else if (tex.slice(0, 2) === '\\\\[' && tex.slice(-2) === '\\\\]') { display = true; tex = tex.slice(2, -2); }\n" +
+      "      else if (tex.slice(0, 2) === '\\\\(' && tex.slice(-2) === '\\\\)') tex = tex.slice(2, -2);\n" +
+      "      else if (tex.charAt(0) === '$' && tex.charAt(tex.length - 1) === '$') tex = tex.slice(1, -1);\n" +
+      "      try { window.katex.render(tex, element, { throwOnError: false, displayMode: display }); } catch (_error) {}\n" +
+      "    });\n" +
+      "  }\n" +
+      "  function refreshPreviewGeometry() { drawRangeBraces(); }\n" +
+      "  window.addEventListener('resize', refreshPreviewGeometry);\n" +
+      "  window.addEventListener('load', refreshPreviewGeometry);\n" +
+      "  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', function () { typesetMath(); setTimeout(refreshPreviewGeometry, 0); }); else { typesetMath(); setTimeout(refreshPreviewGeometry, 0); }\n" +
+      "}());\n";
+    var previewCss =
+      CSS + CONTINUOUS_CELL_FLOW_CSS +
+      "\n" +
+      ".task-range-cell { box-shadow: inset 4px 0 0 var(--task-range-color, #3584e4); }\n" +
+      ".task-range-start { border-top-color: var(--task-range-color, #3584e4); border-top-width: 2px; }\n" +
+      ".task-range-end { border-bottom-color: var(--task-range-color, #3584e4); border-bottom-width: 2px; }\n" +
+      ".task-range-overlay { position:absolute; inset:0 auto auto 0; pointer-events:none; z-index:30; }\n" +
+      ".task-range-brace { position:absolute; overflow:visible; pointer-events:auto; cursor:pointer; }\n" +
+      ".task-range-brace:hover { filter:brightness(.82); }\n" +
+      ".static-range-rail { width: var(--notes-rail-width); min-height: 0; }\n" +
+      ".static-range-note { position: relative; border-left: 4px solid var(--note-color, #3584e4); }\n" +
+      ".static-range-note .note-card-header { font-weight: 700; }\n" +
+      ".deferred-output-slot { display:flex; align-items:center; justify-content:center; min-height:96px; color:#657384; background:#f7f9fb; border:1px dashed #c9d3dd; border-radius:4px; }\n" +
+      ".deferred-output-placeholder { display:flex; align-items:center; gap:.5rem; font: .85rem/1.3 system-ui,sans-serif; }\n" +
+      ".deferred-output-spinner { width:.8rem; height:.8rem; border:2px solid #c9d3dd; border-top-color:#3584e4; border-radius:50%; }\n";
+    return (
+      "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n" +
+      "<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n" +
+      "<title>" + escapeHtml(title) + "</title>\n" +
+      katexHead +
+      "<style>" + previewCss + "</style>\n</head>\n<body>\n" +
+      '<main class="page"><h1 class="sr-only">' + escapeHtml(sourceName) + "</h1>\n" +
+      '<main class="cells-stack" id="cells-stack">\n' + chunk.html +
+      "\n</main></main>\n" +
+      katexScript +
+      "<script>" + staticPreviewBoot + "</script>\n</body>\n</html>\n"
+    );
+  }
+
   function loadNotebookJson(text) {
     var data;
     try {
@@ -4557,6 +4805,7 @@
 
   return {
     convertNotebookToHtml: convertNotebookToHtml,
+    convertNotebookPreviewToHtml: convertNotebookPreviewToHtml,
     convertSettingsToHtml: convertSettingsToHtml,
     renderNotebookChunk: renderNotebookChunk,
     normalizeNotebookNotes: normalizedNotesForNotebook,
@@ -4575,6 +4824,7 @@
     ensureNotebookCellIds: ensureNotebookCellIds,
     resolveNotesCellIds: resolveNotesCellIds,
     noteToJsonObj: noteToJsonObj,
+    newRuntimeNoteId: newRuntimeNoteId,
     cellIdAtIndex: cellIdAtIndex,
     cellIndexById: cellIndexById,
     generateCellId: generateCellId,

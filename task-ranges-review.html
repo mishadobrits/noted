@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Review task ranges</title>
+  <style>
+    :root { color-scheme: light; --ink:#1d2733; --muted:#657384; --line:#d8e0e8; --panel:#fff; --canvas:#f3f6f9; --accent:#1769aa; --accent-soft:#e8f2fb; --danger:#a52a2a; }
+    * { box-sizing: border-box; }
+    body { margin:0; color:var(--ink); background:var(--canvas); font:15px/1.45 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+    header { padding:1.2rem 1.4rem; border-bottom:1px solid var(--line); background:var(--panel); }
+    header h1 { margin:0; font-size:1.45rem; }
+    header p { max-width:70rem; margin:.35rem 0 0; color:var(--muted); }
+    main { min-height:calc(100vh - 7rem); padding:1rem; }
+    .review-layout { display:grid; grid-template-columns:minmax(0,1fr) minmax(20rem,27rem); gap:1rem; height:calc(100vh - 9rem); min-height:34rem; }
+    .preview-panel,.editor-panel { min-width:0; min-height:0; border:1px solid var(--line); border-radius:.65rem; background:var(--panel); box-shadow:0 .2rem .8rem rgb(20 40 60 / 7%); }
+    .preview-panel { overflow:hidden; background:#e9edf1; }
+    #notebook-preview { display:block; width:100%; height:100%; border:0; background:#fff; }
+    .editor-panel { display:flex; flex-direction:column; padding:1rem; }
+    .editor-panel h2 { margin:0; font-size:1.15rem; }
+    .help { margin:.35rem 0 .9rem; color:var(--muted); font-size:.9rem; }
+    .task-list { min-height:0; overflow:auto; display:grid; gap:.6rem; margin:0; padding:0; list-style:none; }
+    .task-row { padding:.7rem; border:1px solid var(--line); border-radius:.5rem; background:#fbfcfd; }
+    .task-row.active { border-color:var(--accent); background:var(--accent-soft); }
+    .task-title { display:block; margin-bottom:.3rem; font-weight:700; }
+    .task-range { display:block; color:var(--muted); font-size:.84rem; }
+    .task-controls { display:flex; flex-wrap:wrap; align-items:center; gap:.45rem; margin-top:.55rem; }
+    .task-controls label { display:inline-flex; align-items:center; gap:.35rem; color:var(--muted); font-size:.84rem; }
+    .task-points { width:4.8rem; padding:.3rem .4rem; border:1px solid var(--line); border-radius:.35rem; color:var(--ink); background:#fff; }
+    button { padding:.45rem .65rem; border:1px solid #b9c5d1; border-radius:.4rem; color:var(--ink); background:#fff; cursor:pointer; font:inherit; }
+    button:hover { border-color:var(--accent); background:#f5faff; }
+    button:disabled { cursor:default; opacity:.55; }
+    button.primary { border-color:var(--accent); color:#fff; background:var(--accent); }
+    button.primary:hover { background:#12598f; }
+    .editor-actions { display:flex; flex-wrap:wrap; gap:.45rem; margin-top:.9rem; padding-top:.9rem; border-top:1px solid var(--line); }
+    .editor-actions .confirm { flex:1 1 100%; padding:.7rem .8rem; font-weight:700; font-size:1rem; }
+    .status { min-height:2.8rem; margin-top:.65rem; color:var(--muted); font-size:.86rem; }
+    .status.error { color:var(--danger); }
+    .loading { display:grid; place-items:center; min-height:50vh; color:var(--muted); }
+    .loading[hidden], [hidden] { display:none !important; }
+    @media (max-width:850px) { .review-layout { grid-template-columns:1fr; height:auto; } .preview-panel { height:55vh; min-height:25rem; } .editor-panel { min-height:30rem; } }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Review task ranges</h1>
+    <p id="review-subtitle">The grading agent is preparing the base notebook and task ranges. Review the highlighted ranges, edit them if needed, then confirm. Confirmation finishes this review step.</p>
+  </header>
+  <main>
+    <div class="loading" id="loading" role="status">Waiting for the grading agent to select the files…</div>
+    <div class="review-layout" id="review-layout" hidden>
+      <section class="preview-panel" aria-label="Base notebook preview"><iframe id="notebook-preview" title="Base notebook preview"></iframe></section>
+      <aside class="editor-panel" aria-labelledby="editor-title">
+        <h2 id="editor-title">Task ranges</h2>
+        <p class="help" id="editor-help">Review every range and point value. To change a boundary, choose a task and click its first and last included cells in the notebook preview.</p>
+        <ol class="task-list" id="task-list"></ol>
+        <div class="editor-actions">
+          <button type="button" id="add-task">Add task</button>
+          <button type="button" id="download-draft">Download draft</button>
+          <button type="button" class="primary confirm" id="confirm-task-ranges">Confirm task ranges</button>
+        </div>
+        <div class="status" id="review-status" role="status" aria-live="polite"></div>
+      </aside>
+    </div>
+  </main>
+  <input type="file" id="base-file" accept=".ipynb" hidden>
+  <input type="file" id="task-file" accept="application/json,.json" hidden>
+
+  <script src="./html-sanitize.js?v=jupyter-md-1"></script>
+  <script src="./notebook-styles.js?v=task-range-header-md-1"></script>
+  <script src="./notebook-viewer.js?v=task-range-boundary-nav-3"></script>
+  <script src="./notebook-diff-mode.js?v=standalone-diff-regex-1"></script>
+  <script src="./marked.umd.js?v=marked-17.0.6"></script>
+  <script src="./marked-bundle.js?v=marked-17.0.6"></script>
+  <script src="./jsdiff.min.js?v=jsdiff-9.0.0"></script>
+  <script src="./jupyter-remove-math.js?v=jupyter-removemath-1"></script>
+  <script src="./latex-diff.js?v=structural-latex-3"></script>
+  <script src="./katex/embedded-assets.js?v=inline-srcdoc-1"></script>
+  <script src="./ipynb-to-html.js?v=task-range-review-renderer-2"></script>
+  <script src="./task-ranges-review.js?v=task-ranges-review-9"></script>
+</body>
+</html>
