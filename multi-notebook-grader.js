@@ -31,6 +31,8 @@
   var taskRangesEditMode = document.getElementById("task-ranges-edit-mode");
   var taskRangesDownload = document.getElementById("task-ranges-download");
   var taskRangesClose = document.getElementById("task-ranges-close");
+  var taskRangePreviewSyncBase = null;
+  var taskRangePreviewSyncTimer = 0;
   var matrixNotePreview = null;
   var matrixNotePreviewCloseTimer = 0;
   var matrixNotePreviewIntent = null;
@@ -102,7 +104,7 @@
       allowNotes: true,
       allowNoteAnchors: true,
       noteFocusHighlighting: false,
-      autoColorNotes: false,
+      autoColorNotes: true,
       showNoteCopyButtons: true,
       notesHorizontalGap: 5.125,
       noteConnectorThickness: 0.140625,
@@ -223,6 +225,7 @@
   var taskRangeDraft = null;
   var taskRangeDraftFile = null;
   var taskRangeDraftBaseFile = null;
+  var taskRangeDraftConfirmed = false;
   var taskRangePreviewModeValue = "preview";
   var taskRangePickTaskIndex = -1;
   var taskRangePickStartId = null;
@@ -406,11 +409,13 @@
       taskRangeDraft = null;
       taskRangeDraftFile = null;
       taskRangeDraftBaseFile = null;
+      taskRangeDraftConfirmed = false;
       taskRangeDraftBase = null;
     }
     if (taskRangeDraftFile && (!taskInput.files.length || taskRangeDraftFile !== taskInput.files[0])) {
       taskRangeDraft = null;
       taskRangeDraftFile = null;
+      taskRangeDraftConfirmed = false;
       taskRangeDraftBase = null;
     }
   }
@@ -476,11 +481,13 @@
       points: 0,
       title: "Task " + String(taskRangeDraft.length + 1),
     });
+    taskRangeDraftConfirmed = false;
     taskRangePickTaskIndex = taskRangeDraft.length - 1;
     taskRangePickStartId = null;
     taskRangePreviewModeValue = "edit";
     syncTaskRangesModeButtons();
-    renderTaskRangePreview(taskRangeDraftBase);
+    renderTaskRangeEditor(taskRangeDraftBase);
+    syncTaskRangePreviewNotes(taskRangeDraftBase, true);
   });
   taskRangesPreviewMode.addEventListener("click", function () {
     taskRangePreviewModeValue = "preview";
@@ -503,8 +510,11 @@
   });
   taskRangesClose.addEventListener("click", function () {
     try {
-      if (taskRangeDraftBase) taskRangeExportDefinitions(normalizePreviewBase(taskRangeDraftBase));
-      setTaskRangesStatus("Task ranges confirmed. They will be used when the notebooks are opened.", false);
+      if (!taskRangeDraftBase) throw new Error("Load the base notebook before confirming task ranges.");
+      var confirmedDefinitions = taskRangeExportDefinitions(normalizePreviewBase(taskRangeDraftBase));
+      download("task_ranges.confirmed.json", confirmedDefinitions);
+      taskRangeDraftConfirmed = true;
+      setTaskRangesStatus("Task ranges confirmed and saved. They will be used when the notebooks are opened.", false);
       taskRangesDialog.close();
     } catch (error) {
       setTaskRangesStatus(error && error.message ? error.message : String(error), true);
@@ -714,8 +724,8 @@
         runtime_note_id: "task-range-preview-" + (index + 1),
         color: colors[index % colors.length],
         opacity: 0.65,
-        header: String(task.title || ("Task " + (index + 1))) + " · " + String(task.points) + " points",
-        comment: "Inclusive range: " + startLabel + "–" + endLabel + ". Click the upper or lower brace boundary to navigate.",
+        header: String(task.points) + " points",
+        comment: String(task.title || ("Task " + (index + 1))) + "\n\nInclusive range: " + startLabel + "–" + endLabel + ". Click the upper or lower brace boundary to navigate.",
         anchors: [{
           target: "cell_range",
           start_cell_id: String(start.id),
@@ -738,6 +748,10 @@
         points: Number(item.points),
       };
     });
+  }
+
+  function markTaskRangeDraftChanged() {
+    taskRangeDraftConfirmed = false;
   }
 
   function taskRangeExportDefinitions(base) {
@@ -775,7 +789,9 @@
       var meta = document.createElement("div");
       meta.className = "task-range-editor-meta";
       var range = document.createElement("span");
-      range.textContent = task.start_cell_id && task.end_cell_id
+      range.textContent = taskRangePickTaskIndex === index && taskRangePickStartId
+        ? "Start cell selected: " + taskRangeCellLabel(base, taskRangePickStartId) + " → choose the last cell"
+        : task.start_cell_id && task.end_cell_id
         ? taskRangeCellLabel(base, task.start_cell_id) + " → " + taskRangeCellLabel(base, task.end_cell_id)
         : "Range not selected yet";
       meta.appendChild(range);
@@ -795,18 +811,26 @@
           return;
         }
         task.points = value;
-        renderTaskRangePreview(base);
+        markTaskRangeDraftChanged();
+        if (!editTaskRangePreviewNote(base, index)) syncTaskRangePreviewNotes(base, true);
       });
       pointsLabel.appendChild(points);
       meta.appendChild(pointsLabel);
       row.appendChild(meta);
       var pick = document.createElement("button");
       pick.type = "button";
-      pick.textContent = taskRangePickTaskIndex === index ? "Click the first cell…" : "Choose cell range";
+      pick.textContent = taskRangePickTaskIndex !== index ? "Choose cell range" : (taskRangePickStartId ? "Choose last cell…" : "Choose first cell…");
       pick.addEventListener("click", function () {
-        taskRangePickTaskIndex = index;
-        taskRangePickStartId = null;
-        taskRangesHelp.textContent = "Click the first included cell in the preview, then the last one. Esc cancels selection.";
+        if (taskRangePickTaskIndex === index && taskRangePickStartId) {
+          taskRangePickStartId = null;
+          taskRangesHelp.textContent = "Selection restarted. Click the first included cell, then the last one. Esc cancels selection.";
+          setTaskRangesStatus("Selection restarted. Choose the first cell for task " + String(index + 1) + ".", false);
+        } else {
+          taskRangePickTaskIndex = index;
+          taskRangePickStartId = null;
+          taskRangesHelp.textContent = "Click the first included cell in the preview, then the last one. The second click is included in the range. Esc cancels selection.";
+          setTaskRangesStatus("Choose the first cell for task " + String(index + 1) + ".", false);
+        }
         taskRangesPreviewModeValue = "edit";
         syncTaskRangesModeButtons();
         renderTaskRangeEditor(base);
@@ -818,9 +842,11 @@
       remove.disabled = taskRangeDraft.length <= 1;
       remove.addEventListener("click", function () {
         taskRangeDraft.splice(index, 1);
+        markTaskRangeDraftChanged();
         taskRangePickTaskIndex = -1;
         taskRangePickStartId = null;
-        renderTaskRangePreview(base);
+        renderTaskRangeEditor(base);
+        syncTaskRangePreviewNotes(base, true);
       });
       row.appendChild(remove);
       taskRangesList.appendChild(row);
@@ -854,8 +880,8 @@
       var cellId = row.getAttribute("data-cell-id");
       if (!taskRangePickStartId) {
         taskRangePickStartId = cellId;
-        taskRangesHelp.textContent = "Now click the last included cell in the notebook preview.";
-        setTaskRangesStatus("Start cell selected: " + cellId + ".", false);
+        taskRangesHelp.textContent = "Now click the last included cell in the notebook preview. The second click is included in the range.";
+        setTaskRangesStatus("Start cell selected: " + cellId + ". Now choose the last cell.", false);
         renderTaskRangeEditor(normalizePreviewBase(taskRangeDraftBase));
         return;
       }
@@ -873,6 +899,7 @@
       }
       task.start_cell_id = String(taskRangePickStartId);
       task.end_cell_id = String(cellId);
+      markTaskRangeDraftChanged();
       try {
         taskRangeDefinitionsFromTasks(base, taskRangeDraftDefinitions().filter(function (entry) {
           return entry.start_cell_id && entry.end_cell_id;
@@ -889,8 +916,83 @@
       taskRangePickTaskIndex = -1;
       taskRangePickStartId = null;
       setTaskRangesStatus("Range updated. Preview refreshed.", false);
-      renderTaskRangePreview(base);
+      renderTaskRangeEditor(base);
+      syncTaskRangePreviewNotes(base, true);
     }, true);
+    if (taskRangePreviewSyncBase === taskRangeDraftBase) scheduleTaskRangePreviewSync(taskRangeDraftBase);
+  }
+
+  function taskRangePreviewViewerApi() {
+    var frameWindow = taskRangesPreviewFrame && taskRangesPreviewFrame.contentWindow;
+    var api = frameWindow && frameWindow.__IPYNB_TO_HTML__;
+    return api && typeof api.replaceNotes === "function" && typeof api.editNote === "function" ? api : null;
+  }
+
+  function scheduleTaskRangePreviewSync(base) {
+    taskRangePreviewSyncBase = base;
+    if (taskRangePreviewSyncTimer) return;
+    var attempts = 0;
+    function attempt() {
+      taskRangePreviewSyncTimer = 0;
+      if (taskRangePreviewSyncBase !== base || taskRangeDraftBase !== base) return;
+      if (syncTaskRangePreviewNotes(base, false, true)) return;
+      attempts += 1;
+      if (attempts >= 120) {
+        setTaskRangesStatus("The notebook preview is still loading; your task-range edits are kept in the draft.", true);
+        return;
+      }
+      taskRangePreviewSyncTimer = window.setTimeout(attempt, 50);
+    }
+    taskRangePreviewSyncTimer = window.setTimeout(attempt, 0);
+  }
+
+  function syncTaskRangePreviewNotes(base, fallbackToRender, retrying) {
+    var api = taskRangePreviewViewerApi();
+    if (!api) {
+      // The preview has already been rendered. Reassigning srcdoc here would
+      // reload the whole notebook after every points/range/task edit. Wait for
+      // the viewer API instead and apply the update in place.
+      if (fallbackToRender && !taskRangesPreviewFrame.srcdoc) renderTaskRangePreview(base);
+      if (!retrying) scheduleTaskRangePreviewSync(base);
+      return false;
+    }
+    try {
+      var definitions = taskRangeDraftDefinitions().filter(function (entry) {
+        return entry.start_cell_id && entry.end_cell_id;
+      });
+      var notes = taskRangePreviewNotes(base, definitions);
+      api.replaceNotes(notes, notes.map(function (note) { return note.runtime_note_id; }));
+      taskRangePreviewSyncBase = null;
+      return true;
+    } catch (error) {
+      setTaskRangesStatus(error && error.message ? error.message : String(error), true);
+      return false;
+    }
+  }
+
+  function editTaskRangePreviewNote(base, index) {
+    var api = taskRangePreviewViewerApi();
+    if (!api) return false;
+    var definitions = taskRangeDraftDefinitions().filter(function (entry) {
+      return entry.start_cell_id && entry.end_cell_id;
+    });
+    var task = taskRangeDraft[index];
+    if (!task || !task.start_cell_id || !task.end_cell_id) return false;
+    var noteIndex = definitions.findIndex(function (entry) {
+      return entry.start_cell_id === String(task.start_cell_id) && entry.end_cell_id === String(task.end_cell_id);
+    });
+    if (noteIndex < 0) return false;
+    try {
+      var normalized = taskRangeDefinitionsFromTasks(base, definitions)[noteIndex];
+      api.editNote("task-range-preview-" + String(noteIndex + 1), {
+        header: String(normalized.points) + " points",
+        comment: String(normalized.title || ("Task " + String(noteIndex + 1))) + "\n\nInclusive range: cell " + String(normalized.start_index + 1) + "–" + String(normalized.end_index + 1) + ". Click the upper or lower brace boundary to navigate.",
+      });
+      return true;
+    } catch (error) {
+      setTaskRangesStatus(error && error.message ? error.message : String(error), true);
+      return false;
+    }
   }
 
   function renderTaskRangePreview(base) {
@@ -933,10 +1035,13 @@
     Promise.all([readFile(baseFile), taskFile ? readFile(taskFile) : Promise.resolve(null)]).then(function (values) {
       var base = normalizePreviewBase(values[0]);
       if (taskFile && !Array.isArray(values[1])) throw new Error("Task ranges JSON must contain an array of tasks.");
+      var reuseConfirmedDraft = taskRangeDraftConfirmed &&
+        taskRangeDraftBaseFile === baseFile && taskRangeDraftFile === taskFile &&
+        Array.isArray(taskRangeDraft);
       taskRangeDraftFile = taskFile;
       taskRangeDraftBaseFile = baseFile;
       taskRangeDraftBase = base;
-      taskRangeDraft = taskFile ? cloneJson(values[1]) : [{
+      taskRangeDraft = reuseConfirmedDraft ? cloneJson(taskRangeDraft) : taskFile ? cloneJson(values[1]) : [{
         start_cell_id: "",
         end_cell_id: "",
         points: 0,
@@ -1369,6 +1474,7 @@
         noteStorageKey: "multi-grader::" + state.baseName + "::" + column.name,
         notes: [],
         defaultDownloadSettings: initialHtmlExportSettings,
+        autoColorNotes: initialHtmlExportSettings.autoColorNotes === true,
         diffInitialMode: "filtered",
         diffIgnoreDeletionPatterns: DEFAULT_IGNORE_DELETION_PATTERNS,
         diffIgnoreAdditionPatterns: DEFAULT_IGNORE_ADDITION_PATTERNS,
@@ -1378,7 +1484,7 @@
         deferredOutputs: heavyOutputs,
       });
       var artifact = {
-        version: 10,
+        version: 11,
         html: html,
         heavyOutputs: heavyOutputs,
         logicalByCellId: lookups.logicalByCellId,
@@ -1417,7 +1523,7 @@
       readSubmissionNotes(column),
     ]).then(function (values) {
       var cached = values[0];
-      if (cached && cached.version === 10 && typeof cached.html === "string" && Array.isArray(cached.heavyOutputs) &&
+      if (cached && cached.version === 11 && typeof cached.html === "string" && Array.isArray(cached.heavyOutputs) &&
           Array.isArray(cached.taskHasRawDiff) && Array.isArray(cached.rawDiffLogicalIndices)) {
         column.artifact = cached;
         column.artifactPromise = null;
@@ -1856,8 +1962,14 @@
       notebookState.baseSourceName = state.baseName;
       notebookState.exportNotebook = column.notebook;
       notebookState.exportSourceName = column.name;
-      try { notebookState.notes = JSON.parse(JSON.stringify(column.notes || [])); }
-      catch (error) { notebookState.notes = column.notes || []; }
+      var initialNotes;
+      try { initialNotes = JSON.parse(JSON.stringify(column.notes || [])); }
+      catch (error) { initialNotes = column.notes || []; }
+      // The room artifact is built before server notes are attached to the
+      // iframe. Use the viewer API so this late replacement also runs its
+      // automatic note-color assignment instead of reverting to yellow.
+      if (typeof notebookState.replaceNotes === "function") notebookState.replaceNotes(initialNotes);
+      else notebookState.notes = initialNotes;
       var initialIndex = column.artifact && column.artifact.cellIndexById
         ? column.artifact.cellIndexById[String(initialCellId)]
         : null;
@@ -4437,6 +4549,7 @@
     taskRangeDraft = null;
     taskRangeDraftFile = null;
     taskRangeDraftBaseFile = null;
+    taskRangeDraftConfirmed = false;
     taskRangeDraftBase = null;
     taskRangePickTaskIndex = -1;
     taskRangePickStartId = null;
