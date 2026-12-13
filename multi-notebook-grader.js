@@ -20,6 +20,23 @@
   var tableView = document.getElementById("table-view");
   var gradeMatrix = document.getElementById("grade-matrix");
   var toggleTableView = document.getElementById("toggle-table-view");
+  var previewTaskRangesButton = document.getElementById("preview-task-ranges");
+  var taskRangesDialog = document.getElementById("task-ranges-dialog");
+  var taskRangesPreviewFrame = document.getElementById("task-ranges-preview-frame");
+  var taskRangesList = document.getElementById("task-ranges-list");
+  var taskRangesAddTask = document.getElementById("task-ranges-add");
+  var taskRangesHelp = document.getElementById("task-ranges-help");
+  var taskRangesStatus = document.getElementById("task-ranges-status");
+  var taskRangesPreviewMode = document.getElementById("task-ranges-preview-mode");
+  var taskRangesEditMode = document.getElementById("task-ranges-edit-mode");
+  var taskRangesDownload = document.getElementById("task-ranges-download");
+  var taskRangesClose = document.getElementById("task-ranges-close");
+  var taskRangePreviewSyncBase = null;
+  var taskRangePreviewSyncTimer = 0;
+  var matrixNotePreview = null;
+  var matrixNotePreviewCloseTimer = 0;
+  var matrixNotePreviewIntent = null;
+  var matrixNotePreviewAnchor = null;
   var gradeDialog = document.getElementById("grade-dialog");
   var gradeForm = document.getElementById("grade-form");
   var gradeContext = document.getElementById("grade-context");
@@ -87,7 +104,7 @@
       allowNotes: true,
       allowNoteAnchors: true,
       noteFocusHighlighting: false,
-      autoColorNotes: false,
+      autoColorNotes: true,
       showNoteCopyButtons: true,
       notesHorizontalGap: 5.125,
       noteConnectorThickness: 0.140625,
@@ -199,10 +216,19 @@
     warmSweepTimer: 0,
     resizeTimer: 0,
     viewMode: "notebooks",
+    matrixTransposed: true,
     tableGeneration: 0,
     inspectingTask: null,
     inspectingStudent: null,
   };
+
+  var taskRangeDraft = null;
+  var taskRangeDraftFile = null;
+  var taskRangeDraftBaseFile = null;
+  var taskRangeDraftConfirmed = false;
+  var taskRangePreviewModeValue = "preview";
+  var taskRangePickTaskIndex = -1;
+  var taskRangePickStartId = null;
 
   function setStatus(message, isError) {
     loadStatus.textContent = message;
@@ -377,6 +403,24 @@
   studentInput.addEventListener("change", function () {
     appendSelectedFiles(studentInput, selectedStudentFiles, true);
   });
+  function updateTaskRangePreviewAvailability() {
+    previewTaskRangesButton.disabled = !(baseInput.files && baseInput.files.length);
+    if (taskRangeDraftBaseFile && (!baseInput.files.length || taskRangeDraftBaseFile !== baseInput.files[0])) {
+      taskRangeDraft = null;
+      taskRangeDraftFile = null;
+      taskRangeDraftBaseFile = null;
+      taskRangeDraftConfirmed = false;
+      taskRangeDraftBase = null;
+    }
+    if (taskRangeDraftFile && (!taskInput.files.length || taskRangeDraftFile !== taskInput.files[0])) {
+      taskRangeDraft = null;
+      taskRangeDraftFile = null;
+      taskRangeDraftConfirmed = false;
+      taskRangeDraftBase = null;
+    }
+  }
+  baseInput.addEventListener("change", updateTaskRangePreviewAvailability);
+  taskInput.addEventListener("change", updateTaskRangePreviewAvailability);
   notesInput.addEventListener("change", function () {
     appendSelectedFiles(notesInput, selectedNotesFiles, false);
   });
@@ -425,6 +469,61 @@
   });
   studentFileList.addEventListener("dragend", resetStudentDrag);
   renderSelectedFiles();
+  updateTaskRangePreviewAvailability();
+  previewTaskRangesButton.addEventListener("click", openTaskRangesDialog);
+  taskRangesPreviewFrame.addEventListener("load", bindTaskRangePreviewFrame);
+  taskRangesAddTask.addEventListener("click", function () {
+    if (!taskRangeDraftBase) return;
+    taskRangeDraft = Array.isArray(taskRangeDraft) ? taskRangeDraft : [];
+    taskRangeDraft.push({
+      start_cell_id: "",
+      end_cell_id: "",
+      points: 0,
+      title: "Task " + String(taskRangeDraft.length + 1),
+    });
+    taskRangeDraftConfirmed = false;
+    taskRangePickTaskIndex = taskRangeDraft.length - 1;
+    taskRangePickStartId = null;
+    taskRangePreviewModeValue = "edit";
+    syncTaskRangesModeButtons();
+    renderTaskRangeEditor(taskRangeDraftBase);
+    syncTaskRangePreviewNotes(taskRangeDraftBase, true);
+  });
+  taskRangesPreviewMode.addEventListener("click", function () {
+    taskRangePreviewModeValue = "preview";
+    syncTaskRangesModeButtons();
+    renderTaskRangeEditor(taskRangeDraftBase);
+  });
+  taskRangesEditMode.addEventListener("click", function () {
+    taskRangePreviewModeValue = "edit";
+    syncTaskRangesModeButtons();
+    renderTaskRangeEditor(taskRangeDraftBase);
+  });
+  taskRangesDownload.addEventListener("click", function () {
+    if (!taskRangeDraft || !taskRangeDraftBase) return;
+    try {
+      download("task_ranges.json", taskRangeExportDefinitions(taskRangeDraftBase));
+      setTaskRangesStatus("Downloaded the current task_ranges.json draft.", false);
+    } catch (error) {
+      setTaskRangesStatus(error && error.message ? error.message : String(error), true);
+    }
+  });
+  taskRangesClose.addEventListener("click", function () {
+    try {
+      if (!taskRangeDraftBase) throw new Error("Load the base notebook before confirming task ranges.");
+      var confirmedDefinitions = taskRangeExportDefinitions(normalizePreviewBase(taskRangeDraftBase));
+      download("task_ranges.confirmed.json", confirmedDefinitions);
+      taskRangeDraftConfirmed = true;
+      setTaskRangesStatus("Task ranges confirmed and saved. They will be used when the notebooks are opened.", false);
+      taskRangesDialog.close();
+    } catch (error) {
+      setTaskRangesStatus(error && error.message ? error.message : String(error), true);
+    }
+  });
+  taskRangesDialog.addEventListener("cancel", function () {
+    taskRangePickTaskIndex = -1;
+    taskRangePickStartId = null;
+  });
 
   function readFile(file) {
     return file.text().then(function (text) {
@@ -585,6 +684,381 @@
   function cloneJson(value) {
     return JSON.parse(JSON.stringify(value));
   }
+
+  function normalizePreviewBase(base) {
+    if (!base || !Array.isArray(base.cells)) throw new Error("The base file is not a notebook.");
+    return IpynbToHtml.ensureNotebookCellIds(base);
+  }
+
+  function taskRangeDefinitionsFromTasks(base, definitions) {
+    var normalizedBase = normalizePreviewBase(base);
+    if (!Array.isArray(definitions) || !definitions.length) return [];
+    var tasks = MultiNotebookCore.splitTasksByCellIds(normalizedBase, definitions);
+    return tasks.map(function (task, index) {
+      var points = Number(definitions[index].points);
+      if (!Number.isFinite(points) || points < 0) throw new Error("Task " + String(index + 1) + " points must be a non-negative number.");
+      var start = normalizedBase.cells[task.startCell];
+      var end = normalizedBase.cells[task.endCell];
+      return {
+        start_cell_id: String(start.id),
+        end_cell_id: String(end.id),
+        points: points,
+        title: task.title,
+        number: task.number,
+        start_index: task.startCell,
+        end_index: task.endCell,
+      };
+    });
+  }
+
+  function taskRangePreviewNotes(base, definitions) {
+    var normalized = taskRangeDefinitionsFromTasks(base, definitions);
+    var colors = ["#3584e4", "#9141ac", "#26a269", "#c64600", "#a51d2d", "#1c71d8"];
+    return normalized.map(function (task, index) {
+      var start = base.cells[task.start_index];
+      var end = base.cells[task.end_index];
+      var startLabel = "cell " + String(task.start_index + 1);
+      var endLabel = "cell " + String(task.end_index + 1);
+      return {
+        note_id: index,
+        runtime_note_id: "task-range-preview-" + (index + 1),
+        color: colors[index % colors.length],
+        opacity: 0.65,
+        header: String(task.points) + " points",
+        comment: String(task.title || ("Task " + (index + 1))) + "\n\nInclusive range: " + startLabel + "–" + endLabel + ". Click the upper or lower brace boundary to navigate.",
+        anchors: [{
+          target: "cell_range",
+          start_cell_id: String(start.id),
+          end_cell_id: String(end.id),
+        }],
+      };
+    });
+  }
+
+  function setTaskRangesStatus(message, isError) {
+    taskRangesStatus.textContent = message || "";
+    taskRangesStatus.classList.toggle("error", !!isError);
+  }
+
+  function taskRangeDraftDefinitions() {
+    return (taskRangeDraft || []).map(function (item) {
+      return {
+        start_cell_id: String(item.start_cell_id || ""),
+        end_cell_id: String(item.end_cell_id || ""),
+        points: Number(item.points),
+      };
+    });
+  }
+
+  function markTaskRangeDraftChanged() {
+    taskRangeDraftConfirmed = false;
+  }
+
+  function taskRangeExportDefinitions(base) {
+    var definitions = taskRangeDraftDefinitions();
+    if (!definitions.length) throw new Error("Add at least one task range before downloading.");
+    if (definitions.some(function (task) { return !task.start_cell_id || !task.end_cell_id; })) {
+      throw new Error("Choose the cell range for every task before downloading.");
+    }
+    return taskRangeDefinitionsFromTasks(base, definitions).map(function (task) {
+      return {
+        start_cell_id: task.start_cell_id,
+        end_cell_id: task.end_cell_id,
+        points: task.points,
+      };
+    });
+  }
+
+  function taskRangeCellLabel(base, cellId) {
+    var index = (base.cells || []).findIndex(function (cell) { return String(cell.id) === String(cellId); });
+    var cell = index >= 0 ? base.cells[index] : null;
+    var source = cell && Array.isArray(cell.source) ? cell.source.join("") : (cell && cell.source) || "";
+    var firstLine = String(source).split(/\r?\n/, 1)[0].replace(/^\s*#{1,6}\s*/, "").trim();
+    return "#" + String(index + 1) + (firstLine ? " · " + firstLine.slice(0, 60) : "");
+  }
+
+  function renderTaskRangeEditor(base) {
+    taskRangesList.replaceChildren();
+    (taskRangeDraft || []).forEach(function (task, index) {
+      var row = document.createElement("li");
+      row.className = "task-range-editor-row" + (taskRangePickTaskIndex === index ? " is-active" : "");
+      var title = document.createElement("span");
+      title.className = "task-range-editor-title";
+      title.textContent = String(index + 1) + ". " + String(task.title || "Task " + (index + 1));
+      row.appendChild(title);
+      var meta = document.createElement("div");
+      meta.className = "task-range-editor-meta";
+      var range = document.createElement("span");
+      range.textContent = taskRangePickTaskIndex === index && taskRangePickStartId
+        ? "Start cell selected: " + taskRangeCellLabel(base, taskRangePickStartId) + " → choose the last cell"
+        : task.start_cell_id && task.end_cell_id
+        ? taskRangeCellLabel(base, task.start_cell_id) + " → " + taskRangeCellLabel(base, task.end_cell_id)
+        : "Range not selected yet";
+      meta.appendChild(range);
+      var pointsLabel = document.createElement("label");
+      pointsLabel.textContent = "Maximum points: ";
+      var points = document.createElement("input");
+      points.className = "task-range-editor-points";
+      points.type = "number";
+      points.min = "0";
+      points.step = "any";
+      points.value = String(task.points);
+      points.addEventListener("change", function () {
+        var value = Number(points.value);
+        if (!Number.isFinite(value) || value < 0) {
+          setTaskRangesStatus("Points must be a non-negative number.", true);
+          points.value = String(task.points);
+          return;
+        }
+        task.points = value;
+        markTaskRangeDraftChanged();
+        if (!editTaskRangePreviewNote(base, index)) syncTaskRangePreviewNotes(base, true);
+      });
+      pointsLabel.appendChild(points);
+      meta.appendChild(pointsLabel);
+      row.appendChild(meta);
+      var pick = document.createElement("button");
+      pick.type = "button";
+      pick.textContent = taskRangePickTaskIndex !== index ? "Choose cell range" : (taskRangePickStartId ? "Choose last cell…" : "Choose first cell…");
+      pick.addEventListener("click", function () {
+        if (taskRangePickTaskIndex === index && taskRangePickStartId) {
+          taskRangePickStartId = null;
+          taskRangesHelp.textContent = "Selection restarted. Click the first included cell, then the last one. Esc cancels selection.";
+          setTaskRangesStatus("Selection restarted. Choose the first cell for task " + String(index + 1) + ".", false);
+        } else {
+          taskRangePickTaskIndex = index;
+          taskRangePickStartId = null;
+          taskRangesHelp.textContent = "Click the first included cell in the preview, then the last one. The second click is included in the range. Esc cancels selection.";
+          setTaskRangesStatus("Choose the first cell for task " + String(index + 1) + ".", false);
+        }
+        taskRangesPreviewModeValue = "edit";
+        syncTaskRangesModeButtons();
+        renderTaskRangeEditor(base);
+      });
+      row.appendChild(pick);
+      var remove = document.createElement("button");
+      remove.type = "button";
+      remove.textContent = "Remove task";
+      remove.disabled = taskRangeDraft.length <= 1;
+      remove.addEventListener("click", function () {
+        taskRangeDraft.splice(index, 1);
+        markTaskRangeDraftChanged();
+        taskRangePickTaskIndex = -1;
+        taskRangePickStartId = null;
+        renderTaskRangeEditor(base);
+        syncTaskRangePreviewNotes(base, true);
+      });
+      row.appendChild(remove);
+      taskRangesList.appendChild(row);
+    });
+  }
+
+  function syncTaskRangesModeButtons() {
+    var editing = taskRangePreviewModeValue === "edit";
+    taskRangesPreviewMode.setAttribute("aria-pressed", editing ? "false" : "true");
+    taskRangesEditMode.setAttribute("aria-pressed", editing ? "true" : "false");
+    taskRangesPreviewMode.classList.toggle("primary", !editing);
+    taskRangesEditMode.classList.toggle("primary", editing);
+    if (!editing) {
+      taskRangePickTaskIndex = -1;
+      taskRangePickStartId = null;
+      taskRangesHelp.textContent = "Preview uses cell-range anchors. Switch to edit mode to choose the first and last cell for a task.";
+    } else {
+      taskRangesHelp.textContent = "Choose a task, then click the first and last included cells in the notebook preview. The edited JSON can be downloaded or opened in the grader.";
+    }
+  }
+
+  function bindTaskRangePreviewFrame() {
+    var frameDocument = taskRangesPreviewFrame.contentDocument;
+    if (!frameDocument) return;
+    frameDocument.addEventListener("click", function (event) {
+      if (taskRangePreviewModeValue !== "edit" || taskRangePickTaskIndex < 0) return;
+      var row = event.target && event.target.closest ? event.target.closest(".cell-row[data-cell-id]") : null;
+      if (!row) return;
+      event.preventDefault();
+      event.stopPropagation();
+      var cellId = row.getAttribute("data-cell-id");
+      if (!taskRangePickStartId) {
+        taskRangePickStartId = cellId;
+        taskRangesHelp.textContent = "Now click the last included cell in the notebook preview. The second click is included in the range.";
+        setTaskRangesStatus("Start cell selected: " + cellId + ". Now choose the last cell.", false);
+        renderTaskRangeEditor(normalizePreviewBase(taskRangeDraftBase));
+        return;
+      }
+      var base = normalizePreviewBase(taskRangeDraftBase);
+      var startIndex = base.cells.findIndex(function (cell) { return String(cell.id) === String(taskRangePickStartId); });
+      var endIndex = base.cells.findIndex(function (cell) { return String(cell.id) === String(cellId); });
+      if (startIndex < 0 || endIndex < 0) return;
+      var task = taskRangeDraft[taskRangePickTaskIndex];
+      var oldStartId = task.start_cell_id;
+      var oldEndId = task.end_cell_id;
+      if (endIndex < startIndex) {
+        var swap = taskRangePickStartId;
+        taskRangePickStartId = cellId;
+        cellId = swap;
+      }
+      task.start_cell_id = String(taskRangePickStartId);
+      task.end_cell_id = String(cellId);
+      markTaskRangeDraftChanged();
+      try {
+        taskRangeDefinitionsFromTasks(base, taskRangeDraftDefinitions().filter(function (entry) {
+          return entry.start_cell_id && entry.end_cell_id;
+        }));
+      } catch (error) {
+        task.start_cell_id = oldStartId;
+        task.end_cell_id = oldEndId;
+        taskRangePickTaskIndex = -1;
+        taskRangePickStartId = null;
+        setTaskRangesStatus(error && error.message ? error.message : String(error), true);
+        renderTaskRangeEditor(base);
+        return;
+      }
+      taskRangePickTaskIndex = -1;
+      taskRangePickStartId = null;
+      setTaskRangesStatus("Range updated. Preview refreshed.", false);
+      renderTaskRangeEditor(base);
+      syncTaskRangePreviewNotes(base, true);
+    }, true);
+    if (taskRangePreviewSyncBase === taskRangeDraftBase) scheduleTaskRangePreviewSync(taskRangeDraftBase);
+  }
+
+  function taskRangePreviewViewerApi() {
+    var frameWindow = taskRangesPreviewFrame && taskRangesPreviewFrame.contentWindow;
+    var api = frameWindow && frameWindow.__IPYNB_TO_HTML__;
+    return api && typeof api.replaceNotes === "function" && typeof api.editNote === "function" ? api : null;
+  }
+
+  function scheduleTaskRangePreviewSync(base) {
+    taskRangePreviewSyncBase = base;
+    if (taskRangePreviewSyncTimer) return;
+    var attempts = 0;
+    function attempt() {
+      taskRangePreviewSyncTimer = 0;
+      if (taskRangePreviewSyncBase !== base || taskRangeDraftBase !== base) return;
+      if (syncTaskRangePreviewNotes(base, false, true)) return;
+      attempts += 1;
+      if (attempts >= 120) {
+        setTaskRangesStatus("The notebook preview is still loading; your task-range edits are kept in the draft.", true);
+        return;
+      }
+      taskRangePreviewSyncTimer = window.setTimeout(attempt, 50);
+    }
+    taskRangePreviewSyncTimer = window.setTimeout(attempt, 0);
+  }
+
+  function syncTaskRangePreviewNotes(base, fallbackToRender, retrying) {
+    var api = taskRangePreviewViewerApi();
+    if (!api) {
+      // The preview has already been rendered. Reassigning srcdoc here would
+      // reload the whole notebook after every points/range/task edit. Wait for
+      // the viewer API instead and apply the update in place.
+      if (fallbackToRender && !taskRangesPreviewFrame.srcdoc) renderTaskRangePreview(base);
+      if (!retrying) scheduleTaskRangePreviewSync(base);
+      return false;
+    }
+    try {
+      var definitions = taskRangeDraftDefinitions().filter(function (entry) {
+        return entry.start_cell_id && entry.end_cell_id;
+      });
+      var notes = taskRangePreviewNotes(base, definitions);
+      api.replaceNotes(notes, notes.map(function (note) { return note.runtime_note_id; }));
+      taskRangePreviewSyncBase = null;
+      return true;
+    } catch (error) {
+      setTaskRangesStatus(error && error.message ? error.message : String(error), true);
+      return false;
+    }
+  }
+
+  function editTaskRangePreviewNote(base, index) {
+    var api = taskRangePreviewViewerApi();
+    if (!api) return false;
+    var definitions = taskRangeDraftDefinitions().filter(function (entry) {
+      return entry.start_cell_id && entry.end_cell_id;
+    });
+    var task = taskRangeDraft[index];
+    if (!task || !task.start_cell_id || !task.end_cell_id) return false;
+    var noteIndex = definitions.findIndex(function (entry) {
+      return entry.start_cell_id === String(task.start_cell_id) && entry.end_cell_id === String(task.end_cell_id);
+    });
+    if (noteIndex < 0) return false;
+    try {
+      var normalized = taskRangeDefinitionsFromTasks(base, definitions)[noteIndex];
+      api.editNote("task-range-preview-" + String(noteIndex + 1), {
+        header: String(normalized.points) + " points",
+        comment: String(normalized.title || ("Task " + String(noteIndex + 1))) + "\n\nInclusive range: cell " + String(normalized.start_index + 1) + "–" + String(normalized.end_index + 1) + ". Click the upper or lower brace boundary to navigate.",
+      });
+      return true;
+    } catch (error) {
+      setTaskRangesStatus(error && error.message ? error.message : String(error), true);
+      return false;
+    }
+  }
+
+  function renderTaskRangePreview(base) {
+    taskRangeDraftBase = base;
+    var definitions = taskRangeDraftDefinitions();
+    try {
+      var completeDefinitions = definitions.filter(function (entry) {
+        return entry.start_cell_id && entry.end_cell_id;
+      });
+      var normalized = taskRangeDefinitionsFromTasks(base, completeDefinitions);
+      renderTaskRangeEditor(base);
+      var notes = taskRangePreviewNotes(base, completeDefinitions);
+      taskRangesPreviewFrame.srcdoc = IpynbToHtml.convertNotebookToHtml(base, {
+        title: "Task ranges preview",
+        sourceName: "task_ranges.json",
+        notes: notes,
+        allowNotes: false,
+        allowNoteAnchors: false,
+        includeNotes: true,
+        compactHtml: false,
+      });
+      setTaskRangesStatus(
+        completeDefinitions.length === definitions.length
+          ? "Preview shows " + String(normalized.length) + " cell-range anchors."
+          : "Select a cell range for every task. The preview currently shows " + String(normalized.length) + " anchors.",
+        false
+      );
+    } catch (error) {
+      setTaskRangesStatus(error && error.message ? error.message : String(error), true);
+    }
+  }
+
+  function openTaskRangesDialog() {
+    var baseFile = baseInput.files && baseInput.files[0];
+    var taskFile = taskInput.files && taskInput.files[0];
+    if (!baseFile) {
+      setStatus("Choose the base notebook first.", true);
+      return;
+    }
+    Promise.all([readFile(baseFile), taskFile ? readFile(taskFile) : Promise.resolve(null)]).then(function (values) {
+      var base = normalizePreviewBase(values[0]);
+      if (taskFile && !Array.isArray(values[1])) throw new Error("Task ranges JSON must contain an array of tasks.");
+      var reuseConfirmedDraft = taskRangeDraftConfirmed &&
+        taskRangeDraftBaseFile === baseFile && taskRangeDraftFile === taskFile &&
+        Array.isArray(taskRangeDraft);
+      taskRangeDraftFile = taskFile;
+      taskRangeDraftBaseFile = baseFile;
+      taskRangeDraftBase = base;
+      taskRangeDraft = reuseConfirmedDraft ? cloneJson(taskRangeDraft) : taskFile ? cloneJson(values[1]) : [{
+        start_cell_id: "",
+        end_cell_id: "",
+        points: 0,
+        title: "Task 1",
+      }];
+      taskRangePreviewModeValue = taskFile ? "preview" : "edit";
+      taskRangePickTaskIndex = taskFile ? -1 : 0;
+      taskRangePickStartId = null;
+      syncTaskRangesModeButtons();
+      renderTaskRangePreview(base);
+      taskRangesDialog.showModal();
+    }).catch(function (error) {
+      setTaskRangesStatus(error && error.message ? error.message : String(error), true);
+    });
+  }
+
+  var taskRangeDraftBase = null;
 
   function currentViewerPosition() {
     var column = state.columns[state.activeIndex];
@@ -1000,6 +1474,7 @@
         noteStorageKey: "multi-grader::" + state.baseName + "::" + column.name,
         notes: [],
         defaultDownloadSettings: initialHtmlExportSettings,
+        autoColorNotes: initialHtmlExportSettings.autoColorNotes === true,
         diffInitialMode: "filtered",
         diffIgnoreDeletionPatterns: DEFAULT_IGNORE_DELETION_PATTERNS,
         diffIgnoreAdditionPatterns: DEFAULT_IGNORE_ADDITION_PATTERNS,
@@ -1009,7 +1484,7 @@
         deferredOutputs: heavyOutputs,
       });
       var artifact = {
-        version: 10,
+        version: 11,
         html: html,
         heavyOutputs: heavyOutputs,
         logicalByCellId: lookups.logicalByCellId,
@@ -1048,7 +1523,7 @@
       readSubmissionNotes(column),
     ]).then(function (values) {
       var cached = values[0];
-      if (cached && cached.version === 10 && typeof cached.html === "string" && Array.isArray(cached.heavyOutputs) &&
+      if (cached && cached.version === 11 && typeof cached.html === "string" && Array.isArray(cached.heavyOutputs) &&
           Array.isArray(cached.taskHasRawDiff) && Array.isArray(cached.rawDiffLogicalIndices)) {
         column.artifact = cached;
         column.artifactPromise = null;
@@ -1327,6 +1802,16 @@
         diffIgnoreDeletionPatterns: DEFAULT_IGNORE_DELETION_PATTERNS,
         diffIgnoreAdditionPatterns: DEFAULT_IGNORE_ADDITION_PATTERNS,
       });
+      // Keep the standalone download's notebook/notes columns as wide as the
+      // notebook mounted in the grader.  The generic converter intentionally
+      // uses a narrower page for ordinary notebook exports.
+      var exportLayoutStyle = [
+        "html{scroll-behavior:auto!important}",
+        "body{padding:.45rem .55rem 4rem!important;background:#f5f7f9!important}",
+        ":root{--page-max:100vw!important;--notes-rail-width:17rem!important;--notes-rail-gap:.55rem!important}",
+        ".cells-stack{gap:.34rem!important}"
+      ].join("");
+      html = html.replace("</head>", "<style data-multi-notebook-grader-layout>" + exportLayoutStyle + "</style>\\n</head>");
       var name = gradedWorkFileName(column, column.name.replace(/\.ipynb$/i, "") + ".html");
       downloadBlobFile(name, new Blob([html], { type: "text/html;charset=utf-8" }));
       showToast("Complete HTML prepared.");
@@ -1477,8 +1962,14 @@
       notebookState.baseSourceName = state.baseName;
       notebookState.exportNotebook = column.notebook;
       notebookState.exportSourceName = column.name;
-      try { notebookState.notes = JSON.parse(JSON.stringify(column.notes || [])); }
-      catch (error) { notebookState.notes = column.notes || []; }
+      var initialNotes;
+      try { initialNotes = JSON.parse(JSON.stringify(column.notes || [])); }
+      catch (error) { initialNotes = column.notes || []; }
+      // The room artifact is built before server notes are attached to the
+      // iframe. Use the viewer API so this late replacement also runs its
+      // automatic note-color assignment instead of reverting to yellow.
+      if (typeof notebookState.replaceNotes === "function") notebookState.replaceNotes(initialNotes);
+      else notebookState.notes = initialNotes;
       var initialIndex = column.artifact && column.artifact.cellIndexById
         ? column.artifact.cellIndexById[String(initialCellId)]
         : null;
@@ -1494,6 +1985,13 @@
     doc.head.appendChild(style);
 
     configureCompleteNotebook(column, doc.querySelector("#cells-stack"));
+    // Wrapping rows into task sections changes their absolute positions.  Run
+    // the same geometry pass used by the standalone viewer after the wrappers
+    // exist so range braces and note cards are not left at their pre-wrap
+    // coordinates.
+    if (notebookState && typeof notebookState.refreshNoteGeometry === "function") {
+      notebookState.refreshNoteGeometry();
+    }
 
     var notebookGradePanel = doc.createElement("div");
     notebookGradePanel.className = "grader-notebook-grade";
@@ -1646,6 +2144,203 @@
       gradeLabel.textContent + ", " + notesLabel.textContent);
   }
 
+  function hideMatrixNotePreview() {
+    clearTimeout(matrixNotePreviewCloseTimer);
+    matrixNotePreviewCloseTimer = 0;
+    matrixNotePreviewIntent = null;
+    matrixNotePreviewAnchor = null;
+    if (!matrixNotePreview) return;
+    matrixNotePreview.hidden = true;
+    matrixNotePreview.replaceChildren();
+  }
+
+  function cancelMatrixNotePreviewClose() {
+    clearTimeout(matrixNotePreviewCloseTimer);
+    matrixNotePreviewCloseTimer = 0;
+    matrixNotePreviewIntent = null;
+  }
+
+  function scheduleMatrixNotePreviewClose() {
+    clearTimeout(matrixNotePreviewCloseTimer);
+    matrixNotePreviewCloseTimer = setTimeout(hideMatrixNotePreview, 420);
+  }
+
+  function renderMatrixNotePreviewContent(content, column, note) {
+    var sourceCard = column && column.doc && column.doc.getElementById("note-comment-" + note.note_id);
+    if (sourceCard) {
+      var header = sourceCard.querySelector(".note-card-header");
+      var body = sourceCard.querySelector(".note-card-body");
+      if (header) {
+        var importedHeader = document.importNode(header, true);
+        Array.from(importedHeader.querySelectorAll(".note-card-actions")).forEach(function (action) {
+          action.remove();
+        });
+        content.appendChild(importedHeader);
+      }
+      if (body) content.appendChild(document.importNode(body, true));
+    }
+    if (!content.childNodes.length) {
+      if (note.header) {
+        var fallbackHeader = document.createElement("div");
+        fallbackHeader.className = "note-card-header md-note";
+        fallbackHeader.innerHTML = IpynbToHtml.markdownToHtml(String(note.header));
+        content.appendChild(fallbackHeader);
+      }
+      var fallbackBody = document.createElement("div");
+      fallbackBody.className = "note-card-body md-note";
+      fallbackBody.innerHTML = IpynbToHtml.markdownToHtml(String(note.comment || ""));
+      content.appendChild(fallbackBody);
+    }
+  }
+
+  function openMatrixNoteInNotebook(column, note) {
+    if (!column || !note) return;
+    hideMatrixNotePreview();
+    setViewMode("notebooks");
+    selectColumn(column.index, true).then(function (activeColumn) {
+      var target = activeColumn || column;
+      var notebookState = target.win && target.win.__IPYNB_TO_HTML__;
+      if (notebookState && typeof notebookState.jumpToNote === "function") {
+        notebookState.jumpToNote(note.note_id);
+        return;
+      }
+      var card = target.doc && target.doc.getElementById("note-comment-" + note.note_id);
+      if (card && typeof card.scrollIntoView === "function") {
+        card.scrollIntoView({ block: "center", behavior: "smooth" });
+      }
+    });
+  }
+
+  function positionMatrixNotePreview(anchor) {
+    if (!matrixNotePreview || matrixNotePreview.hidden) return;
+    var rect = anchor.getBoundingClientRect();
+    var gap = 10;
+    matrixNotePreview.style.left = "0px";
+    matrixNotePreview.style.top = "0px";
+    var width = matrixNotePreview.offsetWidth;
+    var height = matrixNotePreview.offsetHeight;
+    var direction = rect.right + gap + width <= window.innerWidth - 8 ? "right" : "left";
+    var intendedLeft = direction === "right" ? rect.right + gap : rect.left - width - gap;
+    var left = Math.max(8, Math.min(intendedLeft, window.innerWidth - width - 8));
+    var intendedTop = rect.top + (rect.height - height) / 2;
+    var top = Math.max(8, Math.min(intendedTop, window.innerHeight - height - 8));
+    matrixNotePreview.dataset.direction = direction;
+    matrixNotePreview.style.left = Math.round(left) + "px";
+    matrixNotePreview.style.top = Math.round(top) + "px";
+  }
+
+  function pointInsideMatrixNotePreview(x, y) {
+    if (!matrixNotePreview || matrixNotePreview.hidden) return false;
+    var rect = matrixNotePreview.getBoundingClientRect();
+    return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+  }
+
+  function matrixNotePreviewIntentResult(intent, x, y) {
+    if (pointInsideMatrixNotePreview(x, y)) return "preview";
+    var totalTravel = intent.targetX - intent.startX;
+    if (!totalTravel) return "outside";
+    var progress = (x - intent.startX) / totalTravel;
+    if (progress < 0 || progress > 1) return "outside";
+    var distance = Math.abs(intent.targetX - x);
+    if (distance > intent.lastDistance + 5) return "outside";
+    var top = intent.startY + (intent.targetTop - intent.startY) * progress;
+    var bottom = intent.startY + (intent.targetBottom - intent.startY) * progress;
+    return y >= Math.min(top, bottom) - 12 && y <= Math.max(top, bottom) + 12 ? "corridor" : "outside";
+  }
+
+  function beginMatrixNotePreviewIntent(event) {
+    if (!matrixNotePreview || matrixNotePreview.hidden || !matrixNotePreviewAnchor) return;
+    var popupRect = matrixNotePreview.getBoundingClientRect();
+    var direction = matrixNotePreview.dataset.direction || "right";
+    var targetX = direction === "right" ? popupRect.left : popupRect.right;
+    var hasTravelRoom = direction === "right" ? targetX > event.clientX : targetX < event.clientX;
+    if (!hasTravelRoom) {
+      scheduleMatrixNotePreviewClose();
+      return;
+    }
+    matrixNotePreviewIntent = {
+      startX: event.clientX,
+      startY: event.clientY,
+      targetX: targetX,
+      targetTop: popupRect.top,
+      targetBottom: popupRect.bottom,
+      lastDistance: Math.abs(targetX - event.clientX),
+    };
+    scheduleMatrixNotePreviewClose();
+  }
+
+  function handleMatrixNotePreviewPointerMove(event) {
+    var intent = matrixNotePreviewIntent;
+    if (!intent || !matrixNotePreview || matrixNotePreview.hidden) return;
+    var result = matrixNotePreviewIntentResult(intent, event.clientX, event.clientY);
+    if (result === "preview") {
+      cancelMatrixNotePreviewClose();
+      return;
+    }
+    if (result === "corridor") {
+      intent.lastDistance = Math.abs(intent.targetX - event.clientX);
+      scheduleMatrixNotePreviewClose();
+      return;
+    }
+    hideMatrixNotePreview();
+  }
+
+  function showMatrixNotePreview(anchor, column, taskIndex) {
+    if (!column || !column.artifact) return;
+    var entries = notesForTask(column, taskIndex);
+    if (!entries.length) {
+      hideMatrixNotePreview();
+      return;
+    }
+    if (!matrixNotePreview) {
+      matrixNotePreview = document.createElement("div");
+      matrixNotePreview.className = "matrix-note-preview";
+      matrixNotePreview.setAttribute("role", "tooltip");
+      matrixNotePreview.hidden = true;
+      matrixNotePreview.addEventListener("pointerenter", cancelMatrixNotePreviewClose);
+      matrixNotePreview.addEventListener("pointerleave", function (event) {
+        if (matrixNotePreviewAnchor && event.relatedTarget && matrixNotePreviewAnchor.contains(event.relatedTarget)) return;
+        scheduleMatrixNotePreviewClose();
+      });
+      document.body.appendChild(matrixNotePreview);
+    }
+    matrixNotePreview.replaceChildren();
+    entries.forEach(function (entry) {
+      var note = entry.note;
+      var item = document.createElement("div");
+      item.className = "grade-note-content matrix-note-preview-entry";
+      item.setAttribute("role", "button");
+      item.tabIndex = 0;
+      item.setAttribute("aria-label", "Open note " + String(note.header || note.note_id));
+      item.style.setProperty("--note-color", note.color || "#ffe566");
+      renderMatrixNotePreviewContent(item, column, note);
+      item.addEventListener("click", function (event) {
+        if (event.button != null && event.button !== 0) return;
+        event.preventDefault();
+        event.stopPropagation();
+        openMatrixNoteInNotebook(column, note);
+      });
+      item.addEventListener("keydown", function (event) {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        event.stopPropagation();
+        openMatrixNoteInNotebook(column, note);
+      });
+      item.addEventListener("contextmenu", function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        openMatrixNoteInNotebook(column, note);
+      });
+      matrixNotePreview.appendChild(item);
+    });
+    matrixNotePreviewAnchor = anchor;
+    cancelMatrixNotePreviewClose();
+    matrixNotePreview.hidden = false;
+    positionMatrixNotePreview(anchor);
+  }
+
+  document.addEventListener("pointermove", handleMatrixNotePreviewPointerMove);
+
   function updateMatrixStudent(studentIndex) {
     state.tasks.forEach(function (task, taskIndex) {
       updateMatrixCell(taskIndex, studentIndex);
@@ -1695,28 +2390,55 @@
     var head = document.createElement("thead");
     var headRow = document.createElement("tr");
     var corner = document.createElement("th");
-    corner.className = "task-heading";
+    corner.className = "task-heading matrix-corner";
     corner.scope = "col";
-    corner.textContent = "Task × student";
+    var transpose = document.createElement("button");
+    transpose.type = "button";
+    transpose.className = "matrix-transpose-button";
+    transpose.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 18A13 13 0 0 1 18 5"></path><path d="M18 1l4 4-4 4"></path><path d="M1 18l4 4 4-4"></path></svg>';
+    transpose.title = state.matrixTransposed ? "Show tasks as rows" : "Transpose table";
+    transpose.setAttribute("aria-label", transpose.title);
+    transpose.addEventListener("click", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      state.matrixTransposed = !state.matrixTransposed;
+      hideMatrixNotePreview();
+      renderGradeMatrix();
+    });
+    var cornerLabel = document.createElement("span");
+    cornerLabel.className = "matrix-header-label";
+    cornerLabel.textContent = state.matrixTransposed ? "Student × task" : "Task × student";
+    corner.append(transpose, cornerLabel);
     headRow.appendChild(corner);
-    state.columns.forEach(function (column) {
+    var headerItems = state.matrixTransposed ? state.tasks : state.columns;
+    headerItems.forEach(function (item, headerIndex) {
       var th = document.createElement("th");
       th.scope = "col";
-      th.textContent = column.name;
-      th.title = column.name;
+      var label = document.createElement("span");
+      label.className = "matrix-header-label";
+      label.textContent = state.matrixTransposed
+        ? item.title + " · " + item.points + " points"
+        : item.name;
+      th.title = label.textContent;
+      th.appendChild(label);
       headRow.appendChild(th);
     });
     head.appendChild(headRow);
     gradeMatrix.appendChild(head);
     var body = document.createElement("tbody");
-    state.tasks.forEach(function (task, taskIndex) {
+    var rowItems = state.matrixTransposed ? state.columns : state.tasks;
+    rowItems.forEach(function (item, rowIndex) {
       var row = document.createElement("tr");
       var heading = document.createElement("th");
       heading.className = "task-heading";
       heading.scope = "row";
-      heading.textContent = task.title + " · " + task.points + " points";
+      heading.textContent = state.matrixTransposed
+        ? item.name
+        : item.title + " · " + item.points + " points";
       row.appendChild(heading);
-      state.columns.forEach(function (column, studentIndex) {
+      headerItems.forEach(function (_item, columnIndex) {
+        var taskIndex = state.matrixTransposed ? columnIndex : rowIndex;
+        var studentIndex = state.matrixTransposed ? rowIndex : columnIndex;
         var td = document.createElement("td");
         var button = document.createElement("button");
         button.type = "button";
@@ -1728,6 +2450,17 @@
         button.addEventListener("click", function () {
           openMatrixCellDetails(taskIndex, studentIndex);
         });
+        var notesLabel = button.querySelector(".matrix-cell-notes");
+        notesLabel.addEventListener("pointerenter", function () {
+          cancelMatrixNotePreviewClose();
+          showMatrixNotePreview(notesLabel, state.columns[studentIndex], taskIndex);
+        });
+        notesLabel.addEventListener("pointerleave", beginMatrixNotePreviewIntent);
+        notesLabel.addEventListener("focus", function () {
+          cancelMatrixNotePreviewClose();
+          showMatrixNotePreview(notesLabel, state.columns[studentIndex], taskIndex);
+        });
+        notesLabel.addEventListener("blur", hideMatrixNotePreview);
         td.appendChild(button);
         row.appendChild(td);
       });
@@ -1736,16 +2469,19 @@
     gradeMatrix.appendChild(body);
     var summaries = document.createElement("div");
     summaries.className = "matrix-summaries";
-    summaries.setAttribute("aria-label", "Grade summaries by student");
+    summaries.setAttribute("aria-label", state.matrixTransposed ? "Task maximums" : "Grade summaries by student");
     var summarySpacer = document.createElement("div");
     summarySpacer.className = "matrix-summary-spacer";
     summarySpacer.setAttribute("aria-hidden", "true");
     summaries.appendChild(summarySpacer);
-    state.columns.forEach(function (column, studentIndex) {
+    var summaryItems = state.matrixTransposed ? state.tasks : state.columns;
+    summaryItems.forEach(function (item, summaryIndex) {
       var summary = document.createElement("div");
       summary.className = "matrix-summary is-loading";
-      summary.dataset.studentIndex = String(studentIndex);
-      summary.innerHTML = '<span class="matrix-summary-mark">Preparing\u2026</span>';
+      summary.dataset.studentIndex = String(state.matrixTransposed ? -1 : summaryIndex);
+      summary.innerHTML = state.matrixTransposed
+        ? '<span class="matrix-summary-mark">' + String(item.points) + ' max</span>'
+        : '<span class="matrix-summary-mark">Preparing\u2026</span>';
       summaries.appendChild(summary);
     });
     tableView.appendChild(summaries);
@@ -1777,6 +2513,8 @@
     tableView.hidden = !table;
     columnsViewport.hidden = table;
     toggleTableView.textContent = table ? "Notebook view" : "Table view";
+    toggleTableView.title = (table ? "Show notebook view" : "Show table view") + " (Ctrl+Shift+M)";
+    toggleTableView.setAttribute("aria-keyshortcuts", "Control+Shift+M");
     toggleTableView.setAttribute("aria-pressed", table ? "true" : "false");
     if (table) {
       state.warmGeneration += 1;
@@ -3054,6 +3792,42 @@
     });
   }
 
+  function openRoomViewpoint(viewpoint) {
+    if (!viewpoint || typeof viewpoint !== "object") return Promise.resolve(null);
+    var handle = String(viewpoint.submission_handle || "");
+    var column = state.columns.find(function (item) {
+      return item.submission && item.submission.roomHandle === handle;
+    });
+    if (!column) return Promise.reject(new Error("The shared viewpoint references an unknown submission."));
+    var logicalIndex = Number(viewpoint.logicalIndex);
+    var progress = Number(viewpoint.progress);
+    if (!Number.isInteger(logicalIndex) || logicalIndex < 0) {
+      return Promise.reject(new Error("The shared viewpoint has an invalid logical index."));
+    }
+    var coordinate = {
+      logicalIndex: logicalIndex,
+      progress: Number.isFinite(progress) ? Math.max(0, Math.min(1, progress)) : 0,
+    };
+    var exactCellId = viewpoint.cellId == null ? null : String(viewpoint.cellId);
+    setViewMode("notebooks");
+    state.currentLogicalIndex = coordinate.logicalIndex;
+    state.basePosition = coordinate;
+    return selectColumn(column.index, false, exactCellId).then(function (selected) {
+      if (!selected) return null;
+      state.currentLogicalIndex = coordinate.logicalIndex;
+      state.basePosition = coordinate;
+      var exactCell = exactCellId && selected.artifact && selected.artifact.cellIndexById
+        && selected.artifact.cellIndexById[exactCellId] != null
+        ? scrollToCellId(selected, exactCellId)
+        : scrollToLogical(selected, coordinate);
+      return Promise.resolve(exactCell).then(function () {
+        setFocusedCell(selected, cellAtReadingPosition(selected), true);
+        scheduleSync();
+        return selected;
+      });
+    });
+  }
+
   function showNoteInNotebook(column, note, target, taskIndex) {
     if (!column || !target) return Promise.resolve(null);
     return openNotebookLogicalTarget(column, taskIndex, target.logicalIndex).then(function (selected) {
@@ -3295,6 +4069,14 @@
     var ownerDocument = event.target && event.target.ownerDocument;
     var notebookModalOpen = ownerDocument && ownerDocument !== document && ownerDocument.querySelector(".modal-backdrop.open");
     var dialogOpen = gradeDialog.open || matrixCellDialog.open || notebookGradeDialog.open || notebookModalOpen;
+    var tableShortcut = !event.altKey && event.shiftKey && (event.ctrlKey || event.metaKey) &&
+      String(event.key).toLowerCase() === "m";
+    if (tableShortcut && !dialogOpen && !isTextEditingTarget(event.target) && !app.hidden) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) setViewMode(state.viewMode === "table" ? "notebooks" : "table");
+      return;
+    }
     var sessionShortcut = !event.altKey && event.shiftKey && (event.ctrlKey || event.metaKey) &&
       (String(event.key).toLowerCase() === "s" || String(event.key).toLowerCase() === "o");
     if (sessionShortcut && !dialogOpen && !app.hidden) {
@@ -3472,6 +4254,7 @@
   };
 
   function openNotebooks(base, baseName, submissions, taskDefinitions, baseIdentity, grades) {
+    base = normalizePreviewBase(base);
     if (!base || !Array.isArray(base.cells)) throw new Error("The base file is not a notebook.");
     if (!submissions.length) throw new Error("Choose at least one student submission.");
     submissions.forEach(function (submission) {
@@ -3550,9 +4333,10 @@
       setStatus("Only .ipynb notebook files are accepted.", true);
       return;
     }
-    if (!taskFile) {
-      setStatus("Choose a task ranges JSON file.", true);
-      taskInput.focus();
+    var draftIsForCurrentBase = !taskFile && taskRangeDraftBaseFile === baseFile && Array.isArray(taskRangeDraft);
+    if (!taskFile && !draftIsForCurrentBase) {
+      setStatus("Choose a task ranges JSON file, or create one with Preview / edit task ranges.", true);
+      previewTaskRangesButton.focus();
       return;
     }
     var notesByStudent;
@@ -3565,7 +4349,7 @@
     setStatus("Reading notebooks…", false);
     var openButton = document.getElementById("open-selected");
     openButton.disabled = true;
-    Promise.all([readFile(baseFile), readFile(taskFile), gradesFile ? readFile(gradesFile) : undefined]).then(function (values) {
+    Promise.all([readFile(baseFile), taskFile ? readFile(taskFile) : Promise.resolve(null), gradesFile ? readFile(gradesFile) : undefined]).then(function (values) {
       var submissions = studentFiles.map(function (file, index) {
         return {
           name: file.name,
@@ -3573,7 +4357,11 @@
           notesFile: notesByStudent[index],
         };
       });
-      return openNotebooks(values[0], baseFile.name, submissions, values[1], cache.fileIdentity(baseFile), values[2]);
+      var useDraft = taskRangeDraft && ((taskFile && taskRangeDraftFile === taskFile) || (!taskFile && draftIsForCurrentBase));
+      var taskDefinitions = useDraft
+        ? taskRangeExportDefinitions(normalizePreviewBase(values[0]))
+        : values[1];
+      return openNotebooks(values[0], baseFile.name, submissions, taskDefinitions, cache.fileIdentity(baseFile), values[2]);
     }).then(function () {
       if (gradesFile && gradesInput.files[0] === gradesFile) {
         gradesInput.value = "";
@@ -3704,6 +4492,7 @@
     matrixCellDialog.close();
     state.inspectingTask = null;
     state.inspectingStudent = null;
+    state.matrixTransposed = true;
   });
   notebookGradeForm.addEventListener("submit", function (event) {
     event.preventDefault();
@@ -3751,11 +4540,19 @@
     if (gradeDialog.open) gradeDialog.close();
     if (matrixCellDialog.open) matrixCellDialog.close();
     if (notebookGradeDialog.open) notebookGradeDialog.close();
+    if (taskRangesDialog.open) taskRangesDialog.close();
     state.gradingTask = null;
     state.gradingStudent = null;
     state.notebookGradingStudent = null;
     state.inspectingTask = null;
     state.inspectingStudent = null;
+    taskRangeDraft = null;
+    taskRangeDraftFile = null;
+    taskRangeDraftBaseFile = null;
+    taskRangeDraftConfirmed = false;
+    taskRangeDraftBase = null;
+    taskRangePickTaskIndex = -1;
+    taskRangePickStartId = null;
     state.warmGeneration += 1;
     state.preloadGeneration += 1;
     state.openGeneration += 1;
@@ -3774,7 +4571,7 @@
     app.hidden = true;
     setViewMode("notebooks");
     loader.hidden = false;
-    setStatus("Choose a base notebook, student submissions, and a task ranges JSON file.", false);
+    setStatus("Choose a base notebook and student submissions. Task ranges can be loaded or created from scratch.", false);
   });
 
   window.MultiNotebookGrader = {
@@ -3801,6 +4598,7 @@
     setStatus: setStatus,
     showToast: showToast,
     applyRoomWorkspace: applyRoomWorkspace,
+    openRoomViewpoint: openRoomViewpoint,
     roomGradeSnapshot: roomGradeSnapshot,
     roomNotesSnapshot: function (studentIndex) {
       return roomColumnNotes(state.columns[studentIndex]);

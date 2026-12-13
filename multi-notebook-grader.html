@@ -10,6 +10,7 @@
   }
 </script>
 <link rel="stylesheet" href="./export-settings-dialog.css">
+<link rel="stylesheet" href="./katex/katex.min.css">
 <style>
   :root {
     --bg: #eef1f5;
@@ -128,6 +129,9 @@
   .file-picker-button:hover { border-color: var(--accent); background: #f6faff; }
   .file-picker-input:focus-visible + .file-picker-button { outline: 2px solid var(--accent); outline-offset: 2px; }
   .file-picker-help { display: block; margin-top: 0.45rem; color: var(--muted); font-size: 0.86rem; }
+  .task-ranges-file-actions { margin-top: 0.65rem; }
+  .task-ranges-preview-button { display: inline-flex; align-items: center; gap: 0.45rem; }
+  .task-ranges-preview-button svg { width: 1.05rem; height: 1.05rem; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
   .file-list { display: grid; gap: 0.4rem; margin-top: 0.65rem; }
   .file-list:empty { display: none; }
   .file-list-row {
@@ -269,6 +273,11 @@
   .grade-note { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 0.65rem; }
   .grade-note-content { min-width: 0; padding: 0.55rem 0.65rem; border-left: 4px solid var(--note-color, #ffe566); background: #f8f9fa; }
   .grade-note-content .note-card-header { margin-bottom: 0.3rem; font-weight: 700; }
+  .grade-note-content .note-card-header.md-note p,
+  .grade-note-content .note-card-header.md-note ul,
+  .grade-note-content .note-card-header.md-note ol { margin: 0.2em 0; }
+  .grade-note-content .note-card-header.md-note > :first-child { margin-top: 0; }
+  .grade-note-content .note-card-header.md-note > :last-child { margin-bottom: 0; }
   .grade-note-content .note-card-body > :first-child { margin-top: 0; }
   .grade-note-content .note-card-body > :last-child { margin-bottom: 0; }
   .grade-note button { white-space: nowrap; }
@@ -278,7 +287,11 @@
   .dialog-actions { display: flex; justify-content: flex-end; gap: 0.55rem; margin-top: 1rem; }
   .table-view {
     height: 100%;
+    min-width: 0;
+    min-height: 0;
+    max-width: 100%;
     overflow: auto;
+    overscroll-behavior: contain;
     padding: 3.5rem 1rem 1rem;
   }
   .grade-matrix {
@@ -306,6 +319,12 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .grade-matrix thead .matrix-corner {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    white-space: normal;
   }
   .grade-matrix .task-heading {
     position: sticky;
@@ -339,6 +358,93 @@
   .matrix-cell.is-loading { background: #f4f6f8; color: var(--muted); box-shadow: inset 5px 0 #aab3bc; }
   .matrix-cell-grade { font-weight: 750; }
   .matrix-cell-notes { color: var(--muted); font-size: 0.86rem; }
+  .matrix-cell-notes:hover,
+  .matrix-cell-notes:focus-visible { color: var(--accent); text-decoration: underline; }
+  .matrix-transpose-button {
+    flex: 0 0 auto;
+    width: 2rem;
+    height: 2rem;
+    display: inline-grid;
+    place-items: center;
+    margin: -0.2rem 0.1rem -0.2rem -0.2rem;
+    padding: 0;
+    font-size: 1.25rem;
+    line-height: 1;
+  }
+  .matrix-transpose-button svg { width: 1.25rem; height: 1.25rem; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+  .matrix-header-label { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .matrix-note-preview {
+    position: fixed;
+    z-index: 100;
+    width: min(28rem, calc(100vw - 1.5rem));
+    max-height: min(24rem, calc(100vh - 1.5rem));
+    overflow: auto;
+    padding: 0.75rem;
+    border: 1px solid var(--line);
+    border-radius: 0.6rem;
+    background: rgba(255,255,255,0.98);
+    box-shadow: 0 12px 32px rgba(31, 43, 54, 0.24);
+    pointer-events: auto;
+  }
+  .matrix-note-preview::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 0.9rem;
+  }
+  .matrix-note-preview[data-direction="right"]::before { left: -0.9rem; }
+  .matrix-note-preview[data-direction="left"]::before { right: -0.9rem; }
+  .matrix-note-preview[hidden] { display: none; }
+  .matrix-note-preview-entry {
+    margin: 0 0 0.7rem;
+    cursor: pointer;
+    outline: none;
+    transition: filter 0.12s ease, box-shadow 0.12s ease;
+  }
+  .matrix-note-preview-entry:hover,
+  .matrix-note-preview-entry:focus-visible { filter: brightness(0.98); box-shadow: 0 0 0 2px var(--accent-soft); }
+  .matrix-note-preview-entry:last-child { margin-bottom: 0; }
+  .matrix-note-preview .note-card-header { margin-bottom: 0.3rem; font-weight: 700; }
+  .matrix-note-preview .note-card-body { font-size: 0.92rem; line-height: 1.45; }
+  .matrix-note-preview .note-card-body > :first-child,
+  .matrix-note-preview .note-card-header > :first-child { margin-top: 0; }
+  .matrix-note-preview .note-card-body > :last-child,
+  .matrix-note-preview .note-card-header > :last-child { margin-bottom: 0; }
+  .matrix-note-preview .note-card-body p,
+  .matrix-note-preview .note-card-header p { margin: 0.35em 0; }
+  .matrix-note-preview .note-card-body ul,
+  .matrix-note-preview .note-card-body ol,
+  .matrix-note-preview .note-card-header ul,
+  .matrix-note-preview .note-card-header ol { margin: 0.35em 0 0.35em 1.2em; padding: 0; }
+  .task-ranges-dialog {
+    width: min(90rem, calc(100vw - 2rem));
+    height: min(92vh, 58rem);
+    max-width: none;
+    max-height: calc(100vh - 2rem);
+  }
+  .task-ranges-layout { height: 100%; display: grid; grid-template-columns: minmax(0, 1fr) minmax(18rem, 25rem); }
+  .task-ranges-preview { min-width: 0; min-height: 0; background: #f6f7f9; }
+  .task-ranges-preview iframe { display: block; width: 100%; height: 100%; }
+  .task-ranges-editor { min-width: 0; min-height: 0; display: flex; flex-direction: column; padding: 1rem; border-left: 1px solid var(--line); background: var(--panel); }
+  .task-ranges-editor h2 { margin: 0 0 0.35rem; font-size: 1.15rem; }
+  .task-ranges-help { margin: 0 0 0.8rem; color: var(--muted); font-size: 0.86rem; }
+  .task-ranges-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.75rem; }
+  .task-ranges-actions .task-ranges-add { margin-right: auto; }
+  .task-ranges-list { min-height: 0; overflow: auto; display: grid; gap: 0.55rem; margin: 0; padding: 0; list-style: none; }
+  .task-range-editor-row { padding: 0.6rem; border: 1px solid var(--line); border-radius: 0.5rem; background: #f8fafc; }
+  .task-range-editor-row.is-active { border-color: var(--accent); background: var(--accent-soft); }
+  .task-range-editor-title { display: block; margin-bottom: 0.35rem; font-weight: 700; }
+  .task-range-editor-meta { display: grid; gap: 0.25rem; color: var(--muted); font-size: 0.82rem; }
+  .task-range-editor-points { width: 5rem; padding: 0.25rem 0.35rem; border: 1px solid var(--line); border-radius: 0.35rem; }
+  .task-range-editor-row button { margin-top: 0.45rem; }
+  .task-ranges-status { min-height: 1.35em; margin-top: 0.7rem; color: var(--muted); font-size: 0.86rem; }
+  .task-ranges-status.error { color: #9c2f2f; }
+  @media (max-width: 780px) {
+    .task-ranges-dialog { height: calc(100vh - 1rem); }
+    .task-ranges-layout { grid-template-columns: 1fr; grid-template-rows: minmax(18rem, 1fr) minmax(15rem, 45%); }
+    .task-ranges-editor { border-top: 1px solid var(--line); border-left: 0; }
+  }
   .matrix-summaries {
     display: grid;
     align-items: start;
@@ -438,11 +544,17 @@
           <span class="file-picker-help">Choose files again to add more. Drag the three-line handle to change grading order.</span>
           <div class="file-list" id="student-file-list" aria-live="polite"></div>
         </div>
-        <label class="file-box tasks-file" id="task-file-box">
-          <strong>Task ranges JSON (required)</strong>
-          <input type="file" id="task-file" accept="application/json,.json" required>
-          <span>Uses <code>start_cell_id</code>, inclusive <code>end_cell_id</code>, and <code>points</code>.</span>
-        </label>
+        <div class="file-box tasks-file" id="task-file-box">
+          <strong>Task ranges JSON (optional)</strong>
+          <input type="file" id="task-file" accept="application/json,.json">
+          <span>Load an existing file, or leave it empty and create ranges from the base notebook.</span>
+          <div class="task-ranges-file-actions">
+            <button type="button" class="task-ranges-preview-button" id="preview-task-ranges" disabled>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12s3.4-6 9.5-6 9.5 6 9.5 6-3.4 6-9.5 6-9.5-6-9.5-6Z"></path><circle cx="12" cy="12" r="2.6"></circle></svg>
+              <span>Preview / edit task ranges</span>
+            </button>
+          </div>
+        </div>
         <div class="file-box tasks-file" id="notes-file-box">
           <strong>Student notes (optional)</strong>
           <input class="file-picker-input" type="file" id="notes-files" accept="application/json,.json" multiple>
@@ -461,14 +573,14 @@
         <button type="button" class="primary" id="open-selected">Open selected notebooks</button>
         <button type="button" id="btn-settings" aria-haspopup="dialog">Settings</button>
       </div>
-      <div class="status" id="load-status">Choose a base notebook, student submissions, and a task ranges JSON file.</div>
+      <div class="status" id="load-status">Choose a base notebook and student submissions. Task ranges can be loaded or created from scratch.</div>
     </div>
   </section>
 
   <main class="app" id="app" hidden>
     <div class="top-actions" aria-label="File actions">
       <div class="top-actions-panel">
-        <button type="button" id="toggle-table-view" aria-pressed="false">Table view</button>
+        <button type="button" id="toggle-table-view" aria-pressed="false" aria-keyshortcuts="Control+Shift+M" title="Show table view (Ctrl+Shift+M)">Table view</button>
         <button type="button" id="change-files">Change files</button>
       </div>
     </div>
@@ -481,6 +593,24 @@
   </main>
 
   <dialog class="settings-dialog" id="settings-dialog" aria-labelledby="settings-dialog-title"></dialog>
+  <dialog class="task-ranges-dialog" id="task-ranges-dialog" aria-labelledby="task-ranges-dialog-title">
+    <div class="task-ranges-layout">
+      <div class="task-ranges-preview"><iframe id="task-ranges-preview-frame" title="Task ranges preview"></iframe></div>
+      <aside class="task-ranges-editor">
+        <h2 id="task-ranges-dialog-title">Task ranges</h2>
+        <p class="task-ranges-help" id="task-ranges-help">Choose a task, then click the first and last included cells in the notebook preview.</p>
+        <div class="task-ranges-actions">
+          <button type="button" class="task-ranges-add" id="task-ranges-add">Add task</button>
+          <button type="button" id="task-ranges-preview-mode" aria-pressed="true">Preview</button>
+          <button type="button" id="task-ranges-edit-mode" aria-pressed="false">Edit</button>
+          <button type="button" id="task-ranges-download">Download JSON</button>
+          <button type="button" class="primary" id="task-ranges-close">Confirm task ranges</button>
+        </div>
+        <ol class="task-ranges-list" id="task-ranges-list"></ol>
+        <div class="task-ranges-status" id="task-ranges-status" role="status" aria-live="polite"></div>
+      </aside>
+    </div>
+  </dialog>
   <input type="file" id="settings-file" accept="application/json,.json" hidden>
   <input type="file" id="session-file" accept=".json,application/json" hidden>
   <dialog id="grade-dialog">
@@ -566,8 +696,8 @@
 
   <script src="./export-settings-dialog.js"></script>
   <script src="./html-sanitize.js?v=jupyter-md-1"></script>
-  <script src="./notebook-styles.js?v=latex-diff-nav-flash-2"></script>
-  <script src="./notebook-viewer.js?v=latex-diff-nav-flash-2"></script>
+  <script src="./notebook-styles.js?v=task-range-header-md-1"></script>
+  <script src="./notebook-viewer.js?v=task-range-boundary-nav-3"></script>
   <script src="./notebook-diff-mode.js?v=standalone-diff-regex-1"></script>
   <script src="./marked.umd.js?v=marked-17.0.6"></script>
   <script src="./marked-bundle.js?v=marked-17.0.6"></script>
@@ -575,11 +705,11 @@
   <script src="./jupyter-remove-math.js?v=jupyter-removemath-1"></script>
   <script src="./latex-diff.js?v=structural-latex-3"></script>
   <script src="./katex/embedded-assets.js?v=inline-srcdoc-1"></script>
-  <script src="./ipynb-to-html.js?v=note-classification-1"></script>
+  <script src="./ipynb-to-html.js?v=note-header-md-3"></script>
   <script src="./notebook-diff.js?v=standalone-diff-regex-1"></script>
   <script src="./multi-notebook-core.js?v=measured-output-4"></script>
   <script src="./multi-notebook-cache.js?v=decoded-neighbors-6"></script>
-  <script src="./multi-notebook-grader.js?v=server-rooms-1"></script>
-  <script src="./multi-notebook-rooms.js?v=server-rooms-3"></script>
+  <script src="./multi-notebook-grader.js?v=task-range-editor-matrix-preview-4"></script>
+  <script src="./multi-notebook-rooms.js?v=server-viewpoint-1"></script>
 </body>
 </html>

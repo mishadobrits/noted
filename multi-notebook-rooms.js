@@ -22,6 +22,46 @@
   var adminKey = roomId ? "multi-notebook-room-admin::" + roomId : "";
   var invitationKey = roomId ? "multi-notebook-room-invitation::" + roomId : "";
 
+  function fragmentParameters(hash) {
+    var value = String(hash || "").replace(/^#\??/, "");
+    return value.indexOf("=") >= 0 ? new URLSearchParams(value) : null;
+  }
+
+  function roomLinkParameters(search, hash) {
+    var query = new URLSearchParams(String(search || "").replace(/^\?/, ""));
+    var fragment = fragmentParameters(hash);
+    var name = query.get("name") || "";
+    var invitation = query.get("invitation") || "";
+    if (fragment) {
+      if (fragment.has("name")) name = fragment.get("name") || "";
+      if (fragment.has("invitation")) invitation = fragment.get("invitation") || "";
+    }
+    return { name: name.trim(), invitation: invitation.trim() };
+  }
+
+  function removeInvitationFromAddress() {
+    var current = new URL(window.location.href);
+    var changed = current.searchParams.has("invitation");
+    current.searchParams.delete("invitation");
+    var fragment = fragmentParameters(current.hash);
+    if (fragment && fragment.has("invitation")) {
+      changed = true;
+      fragment.delete("invitation");
+      current.hash = fragment.toString() ? "#" + fragment.toString() : "";
+    }
+    if (changed) {
+      window.history.replaceState(window.history.state, "", current.pathname + current.search + current.hash);
+    }
+  }
+
+  var linkedAccess = roomId
+    ? roomLinkParameters(window.location.search, window.location.hash)
+    : { name: "", invitation: "" };
+  if (roomId && linkedAccess.invitation) {
+    sessionStorage.setItem(invitationKey, linkedAccess.invitation);
+    removeInvitationFromAddress();
+  }
+
   function finishRoomBoot() {
     document.documentElement.classList.remove("room-booting");
   }
@@ -171,6 +211,7 @@
     this.busy = 0;
     this.deferred = false;
     this.adminSetup = false;
+    this.viewpointKey = null;
   }
 
   RoomAdapter.prototype.studentName = adapterStudentName;
@@ -189,11 +230,22 @@
   };
 
   RoomAdapter.prototype.apply = function (workspace, force) {
+    var self = this;
     this.workspace = workspace;
     var result = Grader.applyRoomWorkspace(workspace, force);
     this.deferred = !!(result && result.deferred);
     if (result && result.deferred) {
       this.warn("Another grader changed a note while this note editor is open. Close it, then reload the server version or save your edit to resolve the conflict.");
+    }
+    var viewpoint = workspace && workspace.viewpoint;
+    var viewpointKey = viewpoint ? canonical(viewpoint) : null;
+    if (viewpointKey !== this.viewpointKey) {
+      this.viewpointKey = viewpointKey;
+      if (viewpoint && typeof Grader.openRoomViewpoint === "function") {
+        Grader.openRoomViewpoint(viewpoint).catch(function (error) {
+          self.warn("The shared grader viewpoint could not be opened: " + error.message);
+        });
+      }
     }
   };
 
@@ -399,7 +451,7 @@
           '<div class="loader-actions"><a href="/rooms/admin?room=' + roomId + '">Open private room administration</a></div>'
         : "");
     var remembered = localStorage.getItem("multi-notebook-room-actor") || "";
-    document.getElementById("room-actor").value = remembered;
+    document.getElementById("room-actor").value = linkedAccess.name || remembered;
     document.querySelector("h1").textContent = setup ? "Configure multi-notebook grading room" : "Open multi-notebook grading room";
     Grader.setRoomAdapter(adapter);
     finishRoomBoot();
@@ -409,14 +461,31 @@
     var selected = Grader.selectedFiles();
     if (!selected.base || !selected.students.length) throw new Error("Choose one base notebook and at least one student notebook.");
     var files = [selected.base].concat(selected.students);
-    var records = await Promise.all(files.map(async function (file) {
+    // The setup page must retain every byte for the admin manifest.  A
+    // finalized-room browser only needs hashes for access verification and
+    // the base notebook immediately; student notebooks are intentionally left
+    // as File objects so the grader can parse one column at a time.  Reading
+    // and JSON-parsing all large submissions in Promise.all used to duplicate
+    // tens of megabytes per notebook and could kill Chromium's renderer.
+    var retainContent = !!adapter.adminSetup;
+    var records = [];
+    for (var index = 0; index < files.length; index += 1) {
+      var file = files[index];
       var bytes = await rawBytes(file);
-      var notebook = ensureCellIds(JSON.parse(new TextDecoder("utf-8").decode(bytes).replace(/^\uFEFF/, "")));
-      return {
-        clientId: crypto.randomUUID(), file: file, bytes: bytes, notebook: notebook,
+      var record = {
+        clientId: crypto.randomUUID(), file: file,
+        bytes: retainContent ? bytes : null,
+        notebook: null,
         sha256: await sha256(bytes),
       };
-    }));
+      if (retainContent || index === 0) {
+        record.notebook = ensureCellIds(JSON.parse(new TextDecoder("utf-8").decode(bytes).replace(/^\uFEFF/, "")));
+      }
+      records.push(record);
+      // Do not keep a second raw ArrayBuffer alive in the finalized-room
+      // path. The File remains available for lazy parsing by the grader.
+      bytes = null;
+    }
     return { selected: selected, records: records };
   }
 

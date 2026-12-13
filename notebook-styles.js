@@ -766,6 +766,19 @@ mark.note-overlap-exposed-right::before{border-top-right-radius:2px;border-botto
   /* square on the left so header meets the accent bar with no white gap */
   border-radius: 0 var(--radius) 0 0;
 }
+.note-card-header.md-note { line-height: 1.35; }
+.note-card-header.md-note .note-card-title { min-width: 0; flex: 1 1 auto; }
+.note-card-header.md-note .note-card-title > :first-child { margin-top: 0; }
+.note-card-header.md-note .note-card-title > :last-child { margin-bottom: 0; }
+.note-card-header.md-note p { margin: 0.25em 0; }
+.note-card-header.md-note ul, .note-card-header.md-note ol { margin: 0.25em 0 0.25em 1.15em; padding: 0; }
+.note-card-header.md-note h1, .note-card-header.md-note h2, .note-card-header.md-note h3,
+.note-card-header.md-note h4, .note-card-header.md-note h5, .note-card-header.md-note h6 {
+  margin: 0.25em 0 0.15em;
+  color: inherit;
+  font-size: 1em;
+  line-height: 1.25;
+}
 .note-card-title {
   flex: 1 1 auto;
   min-width: 0;
@@ -1220,6 +1233,11 @@ body.note-selection-active .between-cells-mark:not(.is-selected) {
   background: transparent;
   font: inherit;
   text-align: left;
+}
+.modal .note-classification-menu-item {
+  border: 0;
+  box-shadow: none;
+  background: transparent;
 }
 .note-classification-menu-item:hover, .note-classification-menu-item:focus-visible,
 .note-classification-menu-item.is-active {

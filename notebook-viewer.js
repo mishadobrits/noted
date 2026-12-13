@@ -2693,7 +2693,7 @@ async function makeHtmlSelfContained(html) {
   function typesetMath(scope) {
     if (typeof katex === "undefined" || !katex || typeof katex.render !== "function") return;
     const container = scope || document;
-    container.querySelectorAll(".md-rendered .tex-math, .note-card-body .tex-math, .tex-math").forEach(function (el) {
+    container.querySelectorAll(".md-rendered .tex-math, .note-card-body .tex-math, .note-card-header .tex-math, .tex-math").forEach(function (el) {
       if (el.querySelector(".katex")) return;
       const raw = el.getAttribute("data-tex") || "";
       if (!raw) return;
@@ -2788,7 +2788,7 @@ async function makeHtmlSelfContained(html) {
       '<button type="button" data-copy-note="anchors" aria-label="Copy note with anchors" title="Copy note with anchors">' + copyIcon + anchorIcon + '</button>' +
       "</div>";
     const headerHtml = hdr
-      ? ('<div class="note-card-header"><span class="note-card-title">' + escapeHtml(hdr) + "</span>" + copyActionsHtml + "</div>")
+      ? ('<div class="note-card-header md-note"><div class="note-card-title">' + commentMarkdownToHtml(hdr) + "</div>" + copyActionsHtml + "</div>")
       : (copyActionsHtml ? '<div class="note-card-title-row-empty">' + copyActionsHtml + "</div>" : "");
     return (
       '<div class="note-card' + nest + '" id="note-comment-' + norm.note_id + '" data-note="' + norm.note_id +
@@ -3498,7 +3498,10 @@ async function makeHtmlSelfContained(html) {
       const row = mark.closest && mark.closest(".cell-row");
       const stack = row && row.closest && row.closest(".cells-stack");
       if (!row || !stack) return "mark:" + marks.indexOf(mark);
-      const rows = Array.prototype.slice.call(stack.querySelectorAll(":scope > .cell-row"));
+      // The multi-notebook grader wraps rows in task sections after the
+      // notebook has initially rendered.  Keep route ordering based on the
+      // document order of all rows, not only direct children of the stack.
+      const rows = Array.prototype.slice.call(stack.querySelectorAll(".cell-row"));
       const rowIndex = rows.indexOf(row);
       const gapIndex = rowIndex + (mark.getAttribute("data-side") === "below" ? 1 : 0);
       return stacks.indexOf(stack) + ":" + gapIndex;
@@ -3819,6 +3822,10 @@ async function makeHtmlSelfContained(html) {
             rangeStrokeWidth: Math.max(startStrokeWidth, endStrokeWidth, 1),
             noteId: String(id),
             anchorIndex: anchorIndex,
+            rangeTopBoundary: startsOnTop ? "start" : "end",
+            rangeBottomBoundary: startsOnTop ? "end" : "start",
+            rangeTopY: topY,
+            rangeBottomY: bottomY,
             routeKey: String(id) + ":" + anchorIndex,
             opacity: connectorOpacity,
             color: getComputedStyle(card).getPropertyValue("--note-color").trim() || "#888"
@@ -3897,9 +3904,17 @@ async function makeHtmlSelfContained(html) {
         lineGroup.setAttribute("role", "button");
         lineGroup.setAttribute("tabindex", "0");
         lineGroup.setAttribute("aria-label", "Go to note anchor " + (Number(seg.anchorIndex) + 1));
+        lineGroup.setAttribute("aria-keyshortcuts", "Enter Space");
+        lineGroup.setAttribute("title", "← Left click: go to anchor · Right click: go to note →");
         if (seg.isRangeBrace) {
           lineGroup.style.setProperty("--cell-range-brace-thickness", seg.rangeStrokeWidth + "px");
           lineGroup.style.setProperty("--cell-range-brace-selected-width", (seg.rangeStrokeWidth * 1.6) + "px");
+          lineGroup.setAttribute("data-range-top-boundary", seg.rangeTopBoundary || "start");
+          lineGroup.setAttribute("data-range-bottom-boundary", seg.rangeBottomBoundary || "end");
+          // Keep the boundary positions in the SVG's own coordinate system.
+          // Viewport coordinates become stale as soon as the notebook scrolls.
+          lineGroup.setAttribute("data-range-top-y", String(seg.rangeTopY - top));
+          lineGroup.setAttribute("data-range-bottom-y", String(seg.rangeBottomY - top));
         }
         lineGroup.appendChild(hitPath);
         lineGroup.appendChild(path);
@@ -4155,7 +4170,9 @@ async function makeHtmlSelfContained(html) {
     if (!marks.length) return;
     const bar = Math.max(3, state.noteConnectorThickness * rootFontSize);
     document.querySelectorAll(".cells-stack").forEach(function (stack) {
-      const rows = Array.prototype.slice.call(stack.querySelectorAll(":scope > .cell-row"));
+      // A host page may group rows inside additional task wrappers.  The
+      // between-cell markers still belong to the same ordered cell sequence.
+      const rows = Array.prototype.slice.call(stack.querySelectorAll(".cell-row"));
       if (!rows.length) return;
       const idToIndex = Object.create(null);
       rows.forEach(function (row, i) {
@@ -4402,6 +4419,7 @@ async function makeHtmlSelfContained(html) {
   function projectDiffAnchorToRight(anchor, displaySource, diff, rightSource) {
     displaySource = String(displaySource || "");
     rightSource = String(rightSource || "");
+    if (anchor && anchor._projectedRightSource === rightSource) return true;
     const substring = String(anchor && anchor.substring || "");
     const occurrence = Math.max(0, Number(anchor && anchor.occurrence) || 0);
     let start = -1;
@@ -4426,6 +4444,7 @@ async function makeHtmlSelfContained(html) {
     anchor.substring = projected;
     anchor.range = [range.start, range.end];
     anchor.occurrence = occurrenceAtOffset(rightSource, projected, range.start);
+    anchor._projectedRightSource = rightSource;
     return true;
   }
 
@@ -4850,8 +4869,13 @@ async function makeHtmlSelfContained(html) {
       }
     }
     if (anchor.target === "cell") {
-      const rangeText = anchorRangeText(targetSource, anchor);
       const displaySource = cellSource(oldCellId);
+      const diff = diffMetadataForCell(oldCellId);
+      if (diff && displaySource !== targetSource && projectDiffAnchorToRight(anchor, displaySource, diff, targetSource)) {
+        anchor.cell_id = target.cellId;
+        return anchor;
+      }
+      const rangeText = anchorRangeText(targetSource, anchor);
       const displaySlice = anchorRangeText(displaySource, anchor);
       if (rangeText && (!substring || rangeText === substring) && (displaySource === targetSource || displaySlice !== substring || rangeText === substring)) {
         anchor.cell_id = target.cellId;
@@ -4865,7 +4889,6 @@ async function makeHtmlSelfContained(html) {
         anchor.range = [start, start + substring.length];
         return anchor;
       }
-      const diff = diffMetadataForCell(oldCellId);
       const candidates = [];
       if (diff) candidates.push({ source: displaySource, diff: diff });
       if (diff && diff.variants && diff.variants.filtered) {
@@ -7910,7 +7933,7 @@ async function makeHtmlSelfContained(html) {
     let forcedSide = null;
     if (!row) {
       const stack = target && target.closest(".cells-stack");
-      const rows = stack ? Array.prototype.slice.call(stack.querySelectorAll(":scope > .cell-row[data-cell-id]")) : [];
+      const rows = stack ? Array.prototype.slice.call(stack.querySelectorAll(".cell-row[data-cell-id]")) : [];
       let bestDistance = Infinity;
       rows.forEach(function (candidate) {
         if (getComputedStyle(candidate).display === "none") return;
@@ -8884,8 +8907,21 @@ async function makeHtmlSelfContained(html) {
     ev.preventDefault();
     ev.stopPropagation();
     const noteId = connector.getAttribute("data-note");
+    let boundary = null;
+    if (connector.classList.contains("cell-range-brace") && Number.isFinite(ev.clientY)) {
+      const svg = connector.ownerSVGElement;
+      const svgRect = svg && svg.getBoundingClientRect ? svg.getBoundingClientRect() : null;
+      const topOffset = svgRect ? svgRect.top : 0;
+      const topY = topOffset + Number(connector.getAttribute("data-range-top-y"));
+      const bottomY = topOffset + Number(connector.getAttribute("data-range-bottom-y"));
+      if (Number.isFinite(topY) && Number.isFinite(bottomY)) {
+        boundary = ev.clientY <= (topY + bottomY) / 2
+          ? connector.getAttribute("data-range-top-boundary")
+          : connector.getAttribute("data-range-bottom-boundary");
+      }
+    }
     selectNote(noteId);
-    jumpToConnectorAnchor(noteId, connector.getAttribute("data-anchor") || "0");
+    jumpToConnectorAnchor(noteId, connector.getAttribute("data-anchor") || "0", boundary);
     return true;
   }
 
@@ -9074,11 +9110,14 @@ async function makeHtmlSelfContained(html) {
     scrollViewportToRect(el.getBoundingClientRect());
   }
 
-  function connectorAnchorMarks(noteId, anchorIndex) {
-    return Array.prototype.slice.call(document.querySelectorAll(
+  function connectorAnchorMarks(noteId, anchorIndex, boundary) {
+    const marks = Array.prototype.slice.call(document.querySelectorAll(
       'mark.note-hl[data-note="' + CSS.escape(String(noteId)) + '"][data-anchor="' +
       CSS.escape(String(anchorIndex)) + '"]'
     ));
+    return boundary === "start" || boundary === "end"
+      ? marks.filter(function (mark) { return mark.getAttribute("data-range-boundary") === boundary; })
+      : marks;
   }
 
   function renderedAnchorMark(mark) {
@@ -9119,8 +9158,8 @@ async function makeHtmlSelfContained(html) {
     }, 1200);
   }
 
-  function jumpToConnectorAnchor(noteId, anchorIndex) {
-    const marks = connectorAnchorMarks(noteId, anchorIndex);
+  function jumpToConnectorAnchor(noteId, anchorIndex, boundary) {
+    const marks = connectorAnchorMarks(noteId, anchorIndex, boundary);
     if (!marks.length) return false;
     let expandedOutput = false;
     marks.forEach(function (mark) {
@@ -9133,7 +9172,7 @@ async function makeHtmlSelfContained(html) {
       expandedOutput = true;
     });
     function finishJump() {
-      const visibleMarks = connectorAnchorMarks(noteId, anchorIndex).filter(renderedAnchorMark);
+      const visibleMarks = connectorAnchorMarks(noteId, anchorIndex, boundary).filter(renderedAnchorMark);
       if (!visibleMarks.length) return;
       scrollViewportToRect(anchorMarksRect(visibleMarks));
       flashConnectorAnchor(visibleMarks);
