@@ -398,6 +398,12 @@
   .matrix-note-preview[hidden] { display: none; }
   .matrix-note-preview-entry {
     margin: 0 0 0.7rem;
+    padding: 0.45rem 0.55rem;
+    border: 1px solid #c8c8c8;
+    border-left: 4px solid var(--note-color, #ffe566);
+    border-radius: 6px;
+    background: #fff;
+    color: var(--ink);
     cursor: pointer;
     outline: none;
     transition: filter 0.12s ease, box-shadow 0.12s ease;
@@ -405,7 +411,21 @@
   .matrix-note-preview-entry:hover,
   .matrix-note-preview-entry:focus-visible { filter: brightness(0.98); box-shadow: 0 0 0 2px var(--accent-soft); }
   .matrix-note-preview-entry:last-child { margin-bottom: 0; }
-  .matrix-note-preview .note-card-header { margin-bottom: 0.3rem; font-weight: 700; }
+  .matrix-note-preview .note-card-header {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    min-height: 1.7rem;
+    margin: -0.45rem -0.55rem 0.35rem;
+    padding: 0.35rem 0.55rem 0.32rem;
+    border-radius: 0 6px 0 0;
+    background: var(--note-color, transparent);
+    color: var(--ink);
+    font-size: 0.78rem;
+    font-weight: 650;
+    letter-spacing: 0.01em;
+    line-height: 1.35;
+  }
   .matrix-note-preview .note-card-body { font-size: 0.92rem; line-height: 1.45; }
   .matrix-note-preview .note-card-body > :first-child,
   .matrix-note-preview .note-card-header > :first-child { margin-top: 0; }
@@ -697,7 +717,7 @@
   <script src="./export-settings-dialog.js"></script>
   <script src="./html-sanitize.js?v=jupyter-md-1"></script>
   <script src="./notebook-styles.js?v=task-range-header-md-1"></script>
-  <script src="./notebook-viewer.js?v=task-range-boundary-nav-3"></script>
+  <script src="./notebook-viewer.js?v=source-selection-offset-1"></script>
   <script src="./notebook-diff-mode.js?v=standalone-diff-regex-1"></script>
   <script src="./marked.umd.js?v=marked-17.0.6"></script>
   <script src="./marked-bundle.js?v=marked-17.0.6"></script>
@@ -705,7 +725,7 @@
   <script src="./jupyter-remove-math.js?v=jupyter-removemath-1"></script>
   <script src="./latex-diff.js?v=structural-latex-3"></script>
   <script src="./katex/embedded-assets.js?v=inline-srcdoc-1"></script>
-  <script src="./ipynb-to-html.js?v=note-header-md-3"></script>
+  <script src="./ipynb-to-html.js?v=newline-gap-anchor-1"></script>
   <script src="./notebook-diff.js?v=standalone-diff-regex-1"></script>
   <script src="./multi-notebook-core.js?v=measured-output-4"></script>
   <script src="./multi-notebook-cache.js?v=decoded-neighbors-6"></script>

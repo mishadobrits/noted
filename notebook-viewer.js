@@ -583,6 +583,42 @@ async function makeHtmlSelfContained(html) {
     return null;
   }
 
+  function normalizeWhitespaceGapAnchor(anchor) {
+    if (!anchor || anchor.target !== "cell" || !Array.isArray(anchor.range) || anchor.range.length !== 2) {
+      return anchor;
+    }
+    const cellId = pickCellId(anchor);
+    if (cellId == null) return anchor;
+    const source = studentSourceForCell(cellId);
+    const start = Math.max(0, Math.min(source.length, Number(anchor.range[0]) || 0));
+    const end = Math.max(start, Math.min(source.length, Number(anchor.range[1]) || 0));
+    const selected = source.slice(start, end);
+    if (!selected || selected.indexOf("\n") < 0 || /\S/.test(selected)) return anchor;
+    const middle = (start + end - 1) / 2;
+    let newline = -1;
+    let distance = Infinity;
+    for (let index = start; index < end; index++) {
+      if (source.charAt(index) !== "\n") continue;
+      const candidateDistance = Math.abs(index - middle);
+      if (candidateDistance < distance) {
+        newline = index;
+        distance = candidateDistance;
+      }
+    }
+    if (newline < 0) return anchor;
+    const line = source.slice(0, newline).split("\n").length - 1;
+    return {
+      target: "between_lines",
+      cell_id: String(cellId),
+      substring: "",
+      occurrence: 0,
+      range: null,
+      line_range: [line, line + 1],
+      after_line: line,
+      side: "below"
+    };
+  }
+
   function normalizeNote(item, noteId) {
     const opacity = noteOpacity(item);
     let anchors = item.anchors;
@@ -667,6 +703,7 @@ async function makeHtmlSelfContained(html) {
       });
     }
     anchors.forEach(resolveLegacyCellOnAnchor);
+    anchors = anchors.map(normalizeWhitespaceGapAnchor);
     const primary = anchors[0] || {};
     let header = item.header;
     if (header == null) header = "";
@@ -5644,6 +5681,56 @@ async function makeHtmlSelfContained(html) {
     return occurrenceAtSourceStart(source, source.slice(start, end), start);
   }
 
+  function selectionTextLength(node) {
+    if (!node) return 0;
+    if (node.nodeType === 3) return String(node.nodeValue || "").length;
+    if (node.nodeType !== 1) return 0;
+    if (node.getAttribute && node.getAttribute("aria-hidden") === "true") return 0;
+    let length = 0;
+    const children = node.childNodes || [];
+    for (let i = 0; i < children.length; i++) length += selectionTextLength(children[i]);
+    return length;
+  }
+
+  function selectionBoundaryOffset(root, container, offset) {
+    if (!root || !container) return -1;
+    let total = 0;
+    let found = false;
+    function walk(node) {
+      if (!node || found) return;
+      if (node === container) {
+        if (node.nodeType === 3) {
+          total += Math.max(0, Math.min(String(node.nodeValue || "").length, Number(offset) || 0));
+        } else {
+          const children = node.childNodes || [];
+          const boundary = Math.max(0, Math.min(children.length, Number(offset) || 0));
+          for (let i = 0; i < boundary; i++) total += selectionTextLength(children[i]);
+        }
+        found = true;
+        return;
+      }
+      if (node.nodeType === 3) {
+        total += String(node.nodeValue || "").length;
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      if (node.getAttribute && node.getAttribute("aria-hidden") === "true") return;
+      const children = node.childNodes || [];
+      for (let i = 0; i < children.length; i++) walk(children[i]);
+    }
+    walk(root);
+    return found ? total : -1;
+  }
+
+  function sourceSelectionOffsets(root, range, sourceLength) {
+    const domLength = selectionTextLength(root);
+    if (domLength !== sourceLength) return null;
+    const start = selectionBoundaryOffset(root, range.startContainer, range.startOffset);
+    const end = selectionBoundaryOffset(root, range.endContainer, range.endOffset);
+    if (start < 0 || end <= start || end > sourceLength) return null;
+    return { start: start, end: end };
+  }
+
   function mapSelectionToSource(cellId, root, range) {
     const view = diffViewForRoot(cellId, root);
     const source = view.source;
@@ -5654,15 +5741,19 @@ async function makeHtmlSelfContained(html) {
     // token after deleted spans are omitted, which then projects to no student
     // text. Preserve the exact Range offset before projecting it to the right.
     if (root.matches && root.matches("pre.source.annotatable")) {
-      const selected = range.toString().replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-      if (!selected) return null;
-      let start = -1;
-      try {
-        const prefix = range.cloneRange();
-        prefix.selectNodeContents(root);
-        prefix.setEnd(range.startContainer, range.startOffset);
-        start = prefix.toString().replace(/\r\n/g, "\n").replace(/\r/g, "\n").length;
-      } catch (e) {}
+      const exact = sourceSelectionOffsets(root, range, source.length);
+      let start = exact ? exact.start : -1;
+      let selected = exact ? source.slice(exact.start, exact.end) : "";
+      if (!selected) {
+        selected = range.toString().replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+        if (!selected) return null;
+        try {
+          const prefix = range.cloneRange();
+          prefix.selectNodeContents(root);
+          prefix.setEnd(range.startContainer, range.startOffset);
+          start = prefix.toString().replace(/\r\n/g, "\n").replace(/\r/g, "\n").length;
+        } catch (e) {}
+      }
       let hit = start >= 0 ? occurrenceAtSourceStart(source, selected, start) : null;
       if (!hit) hit = occurrenceNear(source, selected, Math.max(0, start));
       if (!hit) return null;

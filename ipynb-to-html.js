@@ -3919,6 +3919,42 @@
     }
     notes = notes.slice();
     resolveNotesCellIds(notes, nb);
+    notes.forEach(function (note) {
+      (note.anchors || []).forEach(function (anchor) {
+        if (!anchor || anchor.target !== "cell" || !Array.isArray(anchor.range) || anchor.range.length !== 2) return;
+        var cellIndex = cellIndexById(nb, anchor.cell_id);
+        if (cellIndex < 0) return;
+        var cell = nb.cells[cellIndex];
+        var diff = cellDiffMeta(cell);
+        var source = diff && diff.right_source != null
+          ? String(diff.right_source)
+          : sourceText(cell);
+        var start = Math.max(0, Math.min(source.length, Number(anchor.range[0]) || 0));
+        var end = Math.max(start, Math.min(source.length, Number(anchor.range[1]) || 0));
+        var selected = source.slice(start, end);
+        if (!selected || selected.indexOf("\n") < 0 || /\S/.test(selected)) return;
+        var middle = (start + end - 1) / 2;
+        var newline = -1;
+        var distance = Infinity;
+        for (var index = start; index < end; index++) {
+          if (source.charAt(index) !== "\n") continue;
+          var candidateDistance = Math.abs(index - middle);
+          if (candidateDistance < distance) {
+            newline = index;
+            distance = candidateDistance;
+          }
+        }
+        if (newline < 0) return;
+        var line = source.slice(0, newline).split("\n").length - 1;
+        anchor.target = "between_lines";
+        anchor.substring = "";
+        anchor.occurrence = 0;
+        anchor.line_range = [line, line + 1];
+        anchor.after_line = line;
+        anchor.side = "below";
+        anchor.range = null;
+      });
+    });
     resolveAllNoteMatches(notes);
     return notes;
   }
