@@ -150,7 +150,62 @@ assert.deepEqual(submittedAnchor.range, [5, 18]);
 assert.equal(projectionCalls, 0, "an exact submitted-source range bypasses diff projection");
 
 const graderHtml = fs.readFileSync(path.resolve(__dirname, "multi-notebook-grader.html"), "utf8");
+const graderJs = fs.readFileSync(path.resolve(__dirname, "multi-notebook-grader.js"), "utf8");
+const matrixState = {
+  columns: [{ artifact: {} }],
+  tasks: [{ title: "Task", points: 4 }],
+  grades: { "0:0": { grade: 2 } },
+  notebookGrades: {},
+};
+let matrixNotes = [];
+let matrixHasDiff = true;
+function matrixButton() {
+  const classes = {};
+  const properties = {};
+  const labels = { ".matrix-cell-grade": { textContent: "" }, ".matrix-cell-notes": { textContent: "" } };
+  return {
+    classes, properties, labels, attributes: {},
+    classList: { toggle(name, enabled) { classes[name] = enabled; } },
+    style: {
+      removeProperty(name) { delete properties[name]; },
+      setProperty(name, value) { properties[name] = value; },
+    },
+    querySelector(selector) { return labels[selector]; },
+    setAttribute(name, value) { this.attributes[name] = value; },
+  };
+}
+let activeMatrixButton = matrixButton();
+const updateMatrixCell = new Function(
+  "matrixCell", "state", "gradeKey", "notebookGradeKey", "taskHasRawDiff", "notesForTask",
+  extractBalancedFunction(graderJs, "updateMatrixCell") + "; return updateMatrixCell;"
+)(
+  () => activeMatrixButton,
+  matrixState,
+  (taskIndex, studentIndex) => taskIndex + ":" + studentIndex,
+  studentIndex => String(studentIndex),
+  () => matrixHasDiff,
+  () => matrixNotes
+);
+updateMatrixCell(0, 0);
+assert.equal(activeMatrixButton.classes["is-partial"], true);
+assert.equal(activeMatrixButton.properties["--matrix-score-percent"], "50%");
+assert.equal(activeMatrixButton.labels[".matrix-cell-grade"].textContent, "2");
+assert.equal(activeMatrixButton.labels[".matrix-cell-notes"].textContent, "");
+matrixState.grades["0:0"].grade = 4;
+matrixNotes = [{}, {}, {}];
+activeMatrixButton = matrixButton();
+updateMatrixCell(0, 0);
+assert.equal(activeMatrixButton.classes["is-max"], true);
+assert.equal(activeMatrixButton.labels[".matrix-cell-grade"].textContent, "");
+assert.equal(activeMatrixButton.labels[".matrix-cell-notes"].textContent, "3 notes");
+assert.match(graderHtml, /\.matrix-cell\.is-graded\.is-partial[\s\S]*color-mix\(in oklab[\s\S]*--matrix-score-percent[\s\S]*--danger-soft/);
+assert.match(graderHtml, /--danger-soft:\s*#f6dddd/);
+assert.doesNotMatch(graderHtml, /\.matrix-cell\.is-(?:graded|automatic|loading)\s*\{[^}]*box-shadow:/);
+assert.match(graderHtml, /multi-notebook-grader\.js\?v=matrix-score-display-1/);
+assert.match(graderJs, /var scoreAvailable = [\s\S]+var isMaximum = scoreAvailable[\s\S]+scoredGrade >= maximum/);
+assert.match(graderJs, /if \(isMaximum\) gradeLabel\.textContent = ""/);
+assert.match(graderJs, /notesLabel\.textContent = noteCount \? noteCount \+ " notes" : ""/);
 assert.match(graderHtml, /\.matrix-note-preview-entry\s*\{[^}]*border-left:\s*4px solid var\(--note-color/s);
 assert.match(graderHtml, /\.matrix-note-preview \.note-card-header\s*\{[^}]*background:\s*var\(--note-color/s);
 
-console.log("Note anchor and matrix flyout verification passed.");
+console.log("Note anchor, matrix score and flyout verification passed.");

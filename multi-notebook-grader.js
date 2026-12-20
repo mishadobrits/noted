@@ -2121,10 +2121,21 @@
     var ready = !!column.artifact;
     var automatic = ready && !taskHasRawDiff(column, taskIndex);
     var graded = !!notebookGrade || !!grade;
+    var scoredGrade = notebookGrade ? Number(notebookGrade.grade) : (!automatic && grade ? Number(grade.grade) : null);
+    var maximum = notebookGrade ? Number(notebookGrade.maximum) : Number(state.tasks[taskIndex].points);
+    var scoreAvailable = !!notebookGrade || (!!grade && !automatic);
+    var isMaximum = scoreAvailable && Number.isFinite(scoredGrade) && Number.isFinite(maximum) && scoredGrade >= maximum;
+    var isPartial = scoreAvailable && Number.isFinite(scoredGrade) && Number.isFinite(maximum) && scoredGrade < maximum;
     button.classList.toggle("is-loading", !ready);
     button.classList.toggle("is-automatic", automatic);
     button.classList.toggle("is-graded", ready && graded && !automatic);
     button.classList.toggle("is-ungraded", ready && !graded && !automatic);
+    button.classList.toggle("is-max", ready && isMaximum);
+    button.classList.toggle("is-partial", ready && isPartial);
+    button.style.removeProperty("--matrix-score-percent");
+    if (ready && isPartial && maximum > 0) {
+      button.style.setProperty("--matrix-score-percent", Math.max(0, Math.min(100, scoredGrade / maximum * 100)) + "%");
+    }
     button.disabled = false;
     button.setAttribute("aria-busy", ready ? "false" : "true");
     var gradeLabel = button.querySelector(".matrix-cell-grade");
@@ -2134,14 +2145,15 @@
       notesLabel.textContent = "";
       return;
     }
-    if (notebookGrade) gradeLabel.textContent = String(notebookGrade.grade);
-    else if (automatic) gradeLabel.textContent = "0";
-    else if (grade) gradeLabel.textContent = String(grade.grade);
+    if (isMaximum) gradeLabel.textContent = "";
+    else if (notebookGrade) gradeLabel.textContent = String(notebookGrade.grade);
+    else if (grade && !automatic) gradeLabel.textContent = String(grade.grade);
     else gradeLabel.textContent = "";
     var noteCount = notesForTask(column, taskIndex).length;
-    notesLabel.textContent = noteCount + " notes";
+    notesLabel.textContent = noteCount ? noteCount + " notes" : "";
+    var gradeDescription = notebookGrade ? String(notebookGrade.grade) : (automatic ? "Not graded" : (grade ? String(grade.grade) : "Not graded"));
     button.setAttribute("aria-label", state.tasks[taskIndex].title + ", " + column.name + ", " +
-      gradeLabel.textContent + ", " + notesLabel.textContent);
+      gradeDescription + ", " + notesLabel.textContent);
   }
 
   function hideMatrixNotePreview() {

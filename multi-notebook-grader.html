@@ -22,6 +22,7 @@
     --accent-soft: #e2effb;
     --success: #28784b;
     --success-soft: #e2f3e9;
+    --danger-soft: #f6dddd;
     --column-width: calc(100vw - 1.3rem);
   }
   * { box-sizing: border-box; }
@@ -351,11 +352,14 @@
     border-radius: 0;
     text-align: left;
   }
-  .matrix-cell:hover:not(:disabled) { border: 0; filter: brightness(0.98); }
+  .matrix-cell:hover:not(:disabled) { border: 0; }
   .matrix-cell.is-ungraded { background: #fff; box-shadow: none; }
-  .matrix-cell.is-graded { background: var(--success-soft); box-shadow: inset 5px 0 var(--success); }
-  .matrix-cell.is-automatic { background: #e9ecef; box-shadow: inset 5px 0 #78818a; }
-  .matrix-cell.is-loading { background: #f4f6f8; color: var(--muted); box-shadow: inset 5px 0 #aab3bc; }
+  .matrix-cell.is-graded { background: var(--success-soft); }
+  .matrix-cell.is-graded.is-partial {
+    background: color-mix(in oklab, var(--success-soft) var(--matrix-score-percent), var(--danger-soft));
+  }
+  .matrix-cell.is-automatic { background: #e9ecef; }
+  .matrix-cell.is-loading { background: #f4f6f8; color: var(--muted); }
   .matrix-cell-grade { font-weight: 750; }
   .matrix-cell-notes { color: var(--muted); font-size: 0.86rem; }
   .matrix-cell-notes:hover,
@@ -729,7 +733,7 @@
   <script src="./notebook-diff.js?v=standalone-diff-regex-1"></script>
   <script src="./multi-notebook-core.js?v=measured-output-4"></script>
   <script src="./multi-notebook-cache.js?v=decoded-neighbors-6"></script>
-  <script src="./multi-notebook-grader.js?v=task-range-editor-matrix-preview-4"></script>
+  <script src="./multi-notebook-grader.js?v=matrix-score-display-1"></script>
   <script src="./multi-notebook-rooms.js?v=server-viewpoint-1"></script>
 </body>
 </html>
