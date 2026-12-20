@@ -4908,16 +4908,19 @@ async function makeHtmlSelfContained(html) {
     if (anchor.target === "cell") {
       const displaySource = cellSource(oldCellId);
       const diff = diffMetadataForCell(oldCellId);
-      if (diff && displaySource !== targetSource && projectDiffAnchorToRight(anchor, displaySource, diff, targetSource)) {
-        anchor.cell_id = target.cellId;
-        return anchor;
-      }
+      // Stored and freshly selected anchors use offsets in the submitted
+      // notebook. Accept an exact right-source range before attempting to
+      // project from the merged diff; projecting it again shifts repeated
+      // selections to unrelated text.
       const rangeText = anchorRangeText(targetSource, anchor);
-      const displaySlice = anchorRangeText(displaySource, anchor);
-      if (rangeText && (!substring || rangeText === substring) && (displaySource === targetSource || displaySlice !== substring || rangeText === substring)) {
+      if (rangeText && (!substring || rangeText === substring)) {
         anchor.cell_id = target.cellId;
         anchor.substring = rangeText;
         anchor.occurrence = occurrenceAtOffset(targetSource, rangeText, anchor.range[0] | 0);
+        return anchor;
+      }
+      if (diff && displaySource !== targetSource && projectDiffAnchorToRight(anchor, displaySource, diff, targetSource)) {
+        anchor.cell_id = target.cellId;
         return anchor;
       }
       if (substring && findNth(targetSource, substring, occurrence) >= 0 && !Array.isArray(anchor.range)) {

@@ -424,7 +424,7 @@
   <script src="./export-settings-dialog.js"></script>
   <script src="./html-sanitize.js?v=jupyter-md-1"></script>
   <script src="./notebook-styles.js?v=latex-diff-nav-flash-2"></script>
-  <script src="./notebook-viewer.js?v=source-selection-offset-1"></script>
+  <script src="./notebook-viewer.js?v=note-anchor-projection-1"></script>
   <script src="./notebook-diff-mode.js?v=standalone-diff-regex-1"></script>
   <script src="./marked.umd.js?v=marked-17.0.6"></script>
   <script src="./marked-bundle.js?v=marked-17.0.6"></script>
@@ -785,7 +785,7 @@
     }
     var worker;
     try {
-      worker = new Worker("./notebook-diff-worker.js?v=source-selection-offset-1");
+      worker = new Worker("./notebook-diff-worker.js?v=note-anchor-projection-1");
     } catch (error) {
       buildDiffOnPage();
       return;

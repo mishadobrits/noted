@@ -9,7 +9,7 @@
   importScripts(
     "./html-sanitize.js?v=jupyter-md-1",
     "./notebook-styles.js?v=structural-latex-css-1",
-    "./notebook-viewer.js?v=source-selection-offset-1",
+    "./notebook-viewer.js?v=note-anchor-projection-1",
     "./notebook-diff-mode.js?v=standalone-diff-regex-1",
     "./marked.umd.js?v=marked-17.0.6",
     "./marked-bundle.js?v=marked-17.0.6",
